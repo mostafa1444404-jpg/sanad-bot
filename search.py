@@ -106,12 +106,50 @@ def _parse_ddg_lite(html: str) -> list[Result]:
     return out
 
 
+def _parse_bing(html: str) -> list[Result]:
+    soup = BeautifulSoup(html, "html.parser")
+    out: list[Result] = []
+    for block in soup.select("li.b_algo"):
+        link = block.select_one("h2 a")
+        if not link or not link.get("href"):
+            continue
+        para = block.select_one("p")
+        out.append(Result(
+            title=link.get_text(" ", strip=True),
+            url=link["href"],
+            snippet=para.get_text(" ", strip=True)[:400] if para else "",
+        ))
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _parse_mojeek(html: str) -> list[Result]:
+    soup = BeautifulSoup(html, "html.parser")
+    out: list[Result] = []
+    for block in soup.select("ul.results-standard li"):
+        link = block.select_one("a.title") or block.select_one("h2 a")
+        if not link or not link.get("href"):
+            continue
+        para = block.select_one("p.s") or block.select_one("p")
+        out.append(Result(
+            title=link.get_text(" ", strip=True),
+            url=link["href"],
+            snippet=para.get_text(" ", strip=True)[:400] if para else "",
+        ))
+        if len(out) >= 5:
+            break
+    return out
+
+
 async def _ddg(client: httpx.AsyncClient, query: str) -> list[Result]:
     headers = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
     attempts = [
         ("html", "https://html.duckduckgo.com/html/", {"q": query, "kl": "wt-wt"}, _parse_ddg_html),
         ("lite", "https://lite.duckduckgo.com/lite/", {"q": query}, _parse_ddg_lite),
         ("html-get", "https://html.duckduckgo.com/html/", None, _parse_ddg_html),
+        ("bing", "https://www.bing.com/search", None, _parse_bing),
+        ("mojeek", "https://www.mojeek.com/search", None, _parse_mojeek),
     ]
     last: Exception | None = None
     for name, url, data, parser in attempts:
