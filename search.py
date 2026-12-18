@@ -142,20 +142,42 @@ def _parse_mojeek(html: str) -> list[Result]:
     return out
 
 
+def _parse_rss(xml_text: str) -> list[Result]:
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    out: list[Result] = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        desc = (item.findtext("description") or "").strip()
+        if not title or not link:
+            continue
+        out.append(Result(title=title, url=link, snippet=desc[:400]))
+        if len(out) >= 5:
+            break
+    return out
+
+
 async def _ddg(client: httpx.AsyncClient, query: str) -> list[Result]:
     headers = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
+    q = quote(query)
     attempts = [
-        ("html", "https://html.duckduckgo.com/html/", {"q": query, "kl": "wt-wt"}, _parse_ddg_html),
-        ("lite", "https://lite.duckduckgo.com/lite/", {"q": query}, _parse_ddg_lite),
-        ("html-get", "https://html.duckduckgo.com/html/", None, _parse_ddg_html),
-        ("bing", "https://www.bing.com/search", None, _parse_bing),
-        ("mojeek", "https://www.mojeek.com/search", None, _parse_mojeek),
+        ("bing-rss", f"https://www.bing.com/search?q={q}&format=rss", None, _parse_rss),
+        ("gnews", f"https://news.google.com/rss/search?q={q}&hl=ar&gl=EG&ceid=EG:ar", None, _parse_rss),
+        ("mojeek", f"https://www.mojeek.com/search?q={q}", None, _parse_mojeek),
+        ("bing", f"https://www.bing.com/search?q={q}", None, _parse_bing),
+        ("ddg-html", "https://html.duckduckgo.com/html/", {"q": query, "kl": "wt-wt"}, _parse_ddg_html),
+        ("ddg-lite", "https://lite.duckduckgo.com/lite/", {"q": query}, _parse_ddg_lite),
     ]
     last: Exception | None = None
     for name, url, data, parser in attempts:
         try:
             if data is None:
-                resp = await client.get(f"{url}?q={quote(query)}", headers=headers)
+                resp = await client.get(url, headers=headers)
             else:
                 resp = await client.post(url, data=data, headers=headers)
             if resp.status_code >= 400:
