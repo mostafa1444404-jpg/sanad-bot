@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 from telegram import Update
 from telegram.constants import ChatAction, ParseMode
@@ -28,6 +30,10 @@ log = logging.getLogger("sanad.handlers")
 _last_seen: dict[int, float] = {}
 _user_locks: dict[int, asyncio.Lock] = {}
 _video_lock = asyncio.Lock()
+
+MUSIC_HINTS = ("يوت", "اغني", "أغني", "موسيقى", "song")
+DOWNLOAD_HINTS = ("تنزيل", "تحميل", "نزّل", "حمّل", "download", "mp3", "mp4")
+MUSIC_DOMAINS = ("music.youtube.com", "open.spotify.com", "music.apple.com")
 
 LIVE_HINTS = (
     "اخبار", "أخبار", "اسعار", "أسعار", "سعر", "بكام", "بكام", "كام",
@@ -149,6 +155,38 @@ def _user_lock(user_id: int) -> asyncio.Lock:
         lock = asyncio.Lock()
         _user_locks[user_id] = lock
     return lock
+
+
+def _wants_song(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or len(t) > 200:
+        return False
+    return any(hint in t.lower() for hint in MUSIC_HINTS)
+
+
+def _wants_download(text: str) -> bool:
+    t = (text or "").lower()
+    return any(hint in t for hint in DOWNLOAD_HINTS)
+
+
+def _song_query(text: str) -> str:
+    q = text
+    for word in ("يوتيوب", "يوت", "أغنية", "اغنية", "أغاني", "اغاني", "موسيقى", "song",
+                 "شغل", "هات", "عايز", "عاوز", "سمعني", "لي", "بتاعة", "بتاع"):
+        q = q.replace(word, " ")
+    return re.sub(r"\s+", " ", q).strip(" ؟?!.,،-")
+
+
+def _music_links(results) -> list:
+    out, seen = [], set()
+    for r in results:
+        host = urlparse(r.url).netloc.replace("www.", "")
+        if host in MUSIC_DOMAINS and r.url not in seen:
+            seen.add(r.url)
+            out.append(r)
+        if len(out) >= 3:
+            break
+    return out
 
 
 def _needs_search(text: str) -> bool:
@@ -338,7 +376,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     user = update.effective_user
+
+    if _wants_download(text) and (media.first_url(text) or "mp3" in text.lower() or "mp4" in text.lower()):
+        await _send(
+            message,
+            "مش بعمل تنزيل من المنصات 🙂 لو الملف بتاعك انت، ابعتهولي هنا على طول وأنا أشتغل عليه.",
+        )
+        return
+
     async with _user_lock(user.id):
+        if _wants_song(text):
+            await _handle_song(update, context, text)
+            return
         link = media.only_url(text)
         if link:
             await _handle_link(update, context, link)
@@ -351,6 +400,52 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             persona.chat_system(user_name=user.first_name),
             text,
         )
+
+
+async def _handle_song(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+
+    query = _song_query(text)
+    if len(query) < 2:
+        await _send(message, "اسم الأغنية إيه؟ اكتبهولي وأنا أدور عليه 🎵")
+        return
+
+    usage = store.usage(user.id)
+    if not settings.enable_search or usage["searches"] >= settings.daily_search_limit:
+        await _answer(update, context, persona.chat_system(user_name=user.first_name), text)
+        return
+
+    await _typing(context, message.chat_id)
+    try:
+        results = await search.web_search(
+            settings,
+            f"{query} أغنية official YouTube Music Spotify Apple Music",
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.info("song search failed: %s", exc)
+        results = []
+
+    if results:
+        store.bump(user.id, "searches")
+
+    links = _music_links(results)
+    if links:
+        suffix = "لينكات رسمية:\n" + "\n".join(f"• {r.title}\n{r.url}" for r in links)
+    else:
+        suffix = (
+            "مفيش لينكات رسمية ظهرت في البحث، بس تقدر تدور هنا:\n"
+            f"https://music.youtube.com/search?q={quote(query)}"
+        )
+
+    prompt = (
+        f"الأغنية: {query}\n\n"
+        f"نتايج البحث:\n{search.format_for_model(results)}\n\n"
+        "اكتب سطرين عنها بس، من غير أي لينكات."
+    )
+    await _answer(update, context, persona.song_system(), prompt, max_tokens=400,
+                  suffix=suffix, remember=text)
 
 
 async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE,
@@ -425,6 +520,13 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _gate(update, context):
         return
 
+    if _wants_download(message.caption or ""):
+        await _send(
+            message,
+            "مش بعمل تنزيل من المنصات 🙂 لو الملف بتاعك انت، ابعتهولي هنا على طول وأنا أشتغل عليه.",
+        )
+        return
+
     async with _user_lock(user.id):
         usage = store.usage(user.id)
         if usage["files"] >= settings.daily_file_limit:
@@ -475,6 +577,17 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             attachments=[llm.Attachment(mime, data)],
             max_tokens=1500, remember=f"(ملف) {name}",
         )
+
+
+async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if _wants_download(message.caption or ""):
+        await _send(
+            message,
+            "مش بعمل تنزيل من المنصات 🙂 لو الملف بتاعك انت، ابعتهولي هنا على طول وأنا أشتغل عليه.",
+        )
+        return
+    await _send(message, "الفيديوهات مش مدعومة دلوقتي. ابعتهولي كملف أو اكتبلي اللي محتاجه 🙏")
 
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -581,6 +694,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("video", cmd_video))
 
     app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, on_file))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE, on_video))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 

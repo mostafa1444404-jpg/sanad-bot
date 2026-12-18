@@ -131,7 +131,7 @@ def load() -> Settings:
         groq_model=_str("GROQ_MODEL", "openai/gpt-oss-120b"),
         openrouter_model=_str("OPENROUTER_MODEL", "google/gemma-4-26b-a4b-it:free"),
         thinking_budget=_int("GEMINI_THINKING_BUDGET", 0),
-        daily_msg_limit=_int("DAILY_MSG_LIMIT", 30),
+        daily_msg_limit=_int("DAILY_MSG_LIMIT", 100),
         daily_search_limit=_int("DAILY_SEARCH_LIMIT", 10),
         daily_file_limit=_int("DAILY_FILE_LIMIT", 5),
         daily_video_limit=_int("DAILY_VIDEO_LIMIT", 2),

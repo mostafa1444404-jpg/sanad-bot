@@ -44,7 +44,7 @@ python bot.py
 | `GROQ_API_KEY` | — | فاضي | مزوّد بديل لما جوجل تخلص |
 | `OPENROUTER_API_KEY` | — | فاضي | مزوّد بديل تاني |
 | `TAVILY_API_KEY` | — | فاضي | بحث أدق من DuckDuckGo |
-| `DAILY_MSG_LIMIT` | — | 30 | رسايل كل مستخدم في اليوم |
+| `DAILY_MSG_LIMIT` | — | 100 | رسايل كل مستخدم في اليوم |
 | `DAILY_SEARCH_LIMIT` | — | 10 | بحث لكل مستخدم في اليوم |
 | `DAILY_FILE_LIMIT` | — | 5 | ملفات/لينكات لكل مستخدم في اليوم |
 | `DAILY_VIDEO_LIMIT` | — | 2 | فيديوهات لكل مستخدم في اليوم |
