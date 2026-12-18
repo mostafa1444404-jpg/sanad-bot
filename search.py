@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import urllib.parse
+from urllib.parse import quote
 from dataclasses import dataclass
 
 import httpx
@@ -85,26 +86,58 @@ def _parse_ddg_html(html: str) -> list[Result]:
     return out
 
 
+def _parse_ddg_lite(html: str) -> list[Result]:
+    soup = BeautifulSoup(html, "html.parser")
+    out: list[Result] = []
+    for link in soup.select("a.result-link"):
+        snippet = ""
+        row = link.find_parent("tr")
+        if row is not None:
+            nxt = row.find_next_sibling("tr")
+            if nxt is not None:
+                snippet = nxt.get_text(" ", strip=True)[:400]
+        out.append(Result(
+            title=link.get_text(" ", strip=True),
+            url=_clean_ddg_href(link.get("href", "")),
+            snippet=snippet,
+        ))
+        if len(out) >= 5:
+            break
+    return out
+
+
 async def _ddg(client: httpx.AsyncClient, query: str) -> list[Result]:
     headers = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
-    resp = await client.post(
-        "https://html.duckduckgo.com/html/",
-        data={"q": query, "kl": "wt-wt"},
-        headers=headers,
-        follow_redirects=True,
-    )
-    if resp.status_code >= 400:
-        raise SearchError(f"ddg {resp.status_code}")
-    results = _parse_ddg_html(resp.text)
-    if not results:
-        raise SearchError("ddg مفيش نتايج")
-    return results
+    attempts = [
+        ("html", "https://html.duckduckgo.com/html/", {"q": query, "kl": "wt-wt"}, _parse_ddg_html),
+        ("lite", "https://lite.duckduckgo.com/lite/", {"q": query}, _parse_ddg_lite),
+        ("html-get", "https://html.duckduckgo.com/html/", None, _parse_ddg_html),
+    ]
+    last: Exception | None = None
+    for name, url, data, parser in attempts:
+        try:
+            if data is None:
+                resp = await client.get(f"{url}?q={quote(query)}", headers=headers)
+            else:
+                resp = await client.post(url, data=data, headers=headers)
+            if resp.status_code >= 400:
+                last = SearchError(f"{name} {resp.status_code}")
+                continue
+            results = parser(resp.text)
+            if results:
+                log.info("search ok via %s (%s نتايج)", name, len(results))
+                return results
+            last = SearchError(f"{name} مفيش نتايج")
+        except (httpx.HTTPError, SearchError) as exc:
+            last = exc
+            log.warning("search %s failed: %r", name, exc)
+    raise SearchError(f"كل محاولات البحث فشلت: {last!r}")
 
 
 async def web_search(settings: Settings, query: str) -> list[Result]:
     if not settings.enable_search:
         raise SearchError("البحث مقفول")
-    timeout = httpx.Timeout(25.0, connect=10.0)
+    timeout = httpx.Timeout(30.0, connect=15.0)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         if settings.tavily_api_key:
             try:
