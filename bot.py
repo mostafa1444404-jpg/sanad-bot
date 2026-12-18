@@ -48,6 +48,10 @@ def main() -> None:
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # مكتبة الاتصال بتطبع رابط كل طلب، والرابط فيه التوكن — نقفلها
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
     log = logging.getLogger("sanad")
     log.info("بدأت التشغيل — الموديلات: %s", ", ".join(settings.model_chain))
 
