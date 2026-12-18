@@ -101,8 +101,9 @@ async def _gemini(client: httpx.AsyncClient, settings: Settings, model: str,
     headers = {"x-goog-api-key": settings.gemini_api_key}
 
     resp = await client.post(url, json=payload, headers=headers)
-    # بعض الموديلات مش بتقبل thinkingConfig — بنجرب تاني من غيره
-    if resp.status_code == 400 and "thinkingConfig" in gen and "thinking" in resp.text.lower():
+    # بعض الموديلات مش بتقبل thinkingConfig — بنجرب تاني من غيره مع أي 400
+    if resp.status_code == 400 and "thinkingConfig" in gen:
+        log.info("gemini/%s: 400 — بعيد المحاولة من غير thinkingConfig", model)
         gen.pop("thinkingConfig", None)
         resp = await client.post(url, json=payload, headers=headers)
 
