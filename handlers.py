@@ -696,6 +696,34 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
             pass
 
 
+async def _selftest(settings: Settings) -> None:
+    """اختبار سريع عند التشغيل (بيتفعل بمتغير SELFTEST_ON_START)."""
+    log = logging.getLogger("sanad.selftest")
+    log.info("SELFTEST بدأ")
+    try:
+        reply = await llm.chat(settings, persona.chat_system(user_name="مصطفى"), [],
+                               "ازيك، قولي حاجة لطيفة في سطر")
+        log.info("SELFTEST-1-رد-عادي: %s", reply.text.replace("\n", " | ")[:400])
+    except Exception as exc:  # noqa: BLE001
+        log.error("SELFTEST-1 فشل: %s", exc)
+
+    try:
+        results = await search.web_search(
+            settings, "انت عمري ام كلثوم أغنية official YouTube Spotify Apple Music Anghami")
+        links = _music_links(results)
+        log.info("SELFTEST-2-بحث-أغنية: نتايج=%s لينكات=%s", len(results), [r.url for r in links])
+        reply = await llm.chat(
+            settings, persona.song_system(), [],
+            f"الأغنية: انت عمري\nنتايج البحث:\n{search.format_for_model(results)}\n\nسطرين بس من غير لينكات.",
+            max_tokens=200)
+        log.info("SELFTEST-2-وصف-أغنية: %s", reply.text.replace("\n", " | ")[:300])
+    except Exception as exc:  # noqa: BLE001
+        log.error("SELFTEST-2 فشل: %s", exc)
+
+    log.info("SELFTEST-3-رفض-تنزيل: %s", DOWNLOAD_REFUSAL)
+    log.info("SELFTEST خلص")
+
+
 async def post_init(app: Application) -> None:
     from telegram import BotCommand
 
@@ -712,6 +740,13 @@ async def post_init(app: Application) -> None:
         await app.bot.set_my_commands(commands)
     except TelegramError as exc:
         log.warning("set_my_commands failed: %s", exc)
+
+    settings = app.bot_data.get("settings")
+    if settings is not None and getattr(settings, "selftest", False):
+        try:
+            app.create_task(_selftest(settings))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("selftest skipped: %s", exc)
 
 
 def register(app: Application) -> None:
