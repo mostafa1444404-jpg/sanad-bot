@@ -435,6 +435,37 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
+PLATFORMS = (
+    ("يوتيوب", ("music.youtube.com", "youtube.com", "youtu.be"), "https://music.youtube.com/search?q={q}"),
+    ("سبوتيفاي", ("open.spotify.com",), "https://open.spotify.com/search/{q}"),
+    ("أبل ميوزيك", ("music.apple.com",), "https://music.apple.com/us/search?term={q}"),
+    ("ساوند كلاود", ("soundcloud.com",), "https://soundcloud.com/search?q={q}"),
+    ("أنغامي", ("anghami.com",), "https://play.anghami.com/search/{q}"),
+)
+
+
+def _platform_links(query: str, results) -> list[str]:
+    """لكل منصة: أول لينك حقيقي لو موجود، وإلا لينك بحث على المنصة نفسها."""
+    q = quote(query)
+    lines: list[str] = []
+    used: set[str] = set()
+    for label, domains, search_tpl in PLATFORMS:
+        picked = None
+        for r in results:
+            host = urlparse(r.url).netloc.replace("www.", "")
+            if r.url in used:
+                continue
+            if any(host == d or host.endswith("." + d) for d in domains):
+                picked = r.url
+                break
+        if picked:
+            used.add(picked)
+            lines.append(f"• [{label}]({picked})")
+        else:
+            lines.append(f"• [{label}]({search_tpl.format(q=q)})")
+    return lines
+
+
 async def _handle_song(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
     settings = _settings(context)
     message = update.effective_message
@@ -451,26 +482,25 @@ async def _handle_song(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
         return
 
     await _typing(context, message.chat_id)
+    results = []
     try:
-        results = await search.web_search(
-            settings,
-            f"{query} أغنية official YouTube Music Spotify Apple Music",
-        )
+        results = await search.web_search(settings, f"{query} أغنية")
     except Exception as exc:  # noqa: BLE001
-        log.info("song search failed: %s", exc)
-        results = []
+        log.info("song search failed: %r", exc)
 
-    if results:
-        store.bump(user.id, "searches")
+    # لو مفيش لينكات من منصات الأغاني، بندور جوه المنصتين الأهم
+    if not _music_links(results):
+        for domain in ("music.youtube.com", "open.spotify.com"):
+            try:
+                extra = await search.web_search(settings, f"site:{domain} {query}")
+                results.extend(extra)
+                if _music_links(results):
+                    break
+            except Exception as exc:  # noqa: BLE001
+                log.info("song site search failed (%s): %r", domain, exc)
 
-    links = _music_links(results)
-    if links:
-        suffix = "لينكات رسمية:\n" + "\n".join(f"• {r.title}\n{r.url}" for r in links)
-    else:
-        suffix = (
-            "مفيش لينكات رسمية ظهرت في البحث، بس تقدر تدور هنا:\n"
-            f"https://music.youtube.com/search?q={quote(query)}"
-        )
+    store.bump(user.id, "searches")
+    suffix = "لينكات:\n" + "\n".join(_platform_links(query, results))
 
     prompt = (
         f"الأغنية: {query}\n\n"
@@ -715,7 +745,8 @@ async def _selftest(settings: Settings) -> None:
         except Exception as exc:  # noqa: BLE001
             log.error("SELFTEST-2 البحث فشل: %r", exc)
         links = _music_links(results)
-        log.info("SELFTEST-2-بحث-أغنية: نتايج=%s لينكات=%s", len(results), [r.url for r in links])
+        log.info("SELFTEST-2-بحث-أغنية: نتايج=%s لينكات=%s", len(results),
+                 _platform_links("انت عمري ام كلثوم", results))
         reply = await llm.chat(
             settings, persona.song_system(), [],
             f"الأغنية: انت عمري\nنتايج البحث:\n{search.format_for_model(results)}\n\nسطرين بس من غير لينكات.",
