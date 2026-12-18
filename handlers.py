@@ -705,11 +705,15 @@ async def _selftest(settings: Settings) -> None:
                                "ازيك، قولي حاجة لطيفة في سطر")
         log.info("SELFTEST-1-رد-عادي: %s", reply.text.replace("\n", " | ")[:400])
     except Exception as exc:  # noqa: BLE001
-        log.error("SELFTEST-1 فشل: %s", exc)
+        log.error("SELFTEST-1 فشل: %r", exc)
 
     try:
-        results = await search.web_search(
-            settings, "انت عمري ام كلثوم أغنية official YouTube Spotify Apple Music Anghami")
+        results = []
+        try:
+            results = await search.web_search(
+                settings, "انت عمري ام كلثوم أغنية official YouTube Spotify Apple Music Anghami")
+        except Exception as exc:  # noqa: BLE001
+            log.error("SELFTEST-2 البحث فشل: %r", exc)
         links = _music_links(results)
         log.info("SELFTEST-2-بحث-أغنية: نتايج=%s لينكات=%s", len(results), [r.url for r in links])
         reply = await llm.chat(
@@ -718,7 +722,7 @@ async def _selftest(settings: Settings) -> None:
             max_tokens=200)
         log.info("SELFTEST-2-وصف-أغنية: %s", reply.text.replace("\n", " | ")[:300])
     except Exception as exc:  # noqa: BLE001
-        log.error("SELFTEST-2 فشل: %s", exc)
+        log.error("SELFTEST-2 فشل: %r", exc)
 
     log.info("SELFTEST-3-رفض-تنزيل: %s", DOWNLOAD_REFUSAL)
     log.info("SELFTEST خلص")
