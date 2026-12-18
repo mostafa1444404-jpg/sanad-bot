@@ -31,9 +31,20 @@ _last_seen: dict[int, float] = {}
 _user_locks: dict[int, asyncio.Lock] = {}
 _video_lock = asyncio.Lock()
 
-MUSIC_HINTS = ("يوت", "اغني", "أغني", "موسيقى", "song")
+MUSIC_HINTS = ("يوت", "اغني", "أغني", "موسيقى", "song", "انغامي", "أنغامي")
 DOWNLOAD_HINTS = ("تنزيل", "تحميل", "نزّل", "حمّل", "download", "mp3", "mp4")
-MUSIC_DOMAINS = ("music.youtube.com", "open.spotify.com", "music.apple.com")
+DOWNLOAD_REFUSAL = (
+    "مش بعمل تنزيل ملفات صوت أو فيديو من أي منصة 🙏 "
+    "لو الملف بتاعك انت، ابعتهولي هنا على طول وأنا أشتغل عليه."
+)
+
+MUSIC_DOMAINS = (
+    "music.youtube.com", "youtube.com", "youtu.be",
+    "open.spotify.com",
+    "music.apple.com",
+    "soundcloud.com",
+    "anghami.com", "play.anghami.com",
+)
 
 LIVE_HINTS = (
     "اخبار", "أخبار", "اسعار", "أسعار", "سعر", "بكام", "بكام", "كام",
@@ -52,7 +63,9 @@ WELCOME = """أهلاً بيك 👋
 • /search وبعدها كلمة وأنا أدور في النت
 • /video (لو متفعل) وأنا أعملك فيديو شرح
 
-عندك *{daily}* رسالة في اليوم. /help فيه كل حاجة."""
+عندك *{daily}* رسالة في اليوم. /help فيه كل حاجة.
+
+رسايلك بتتبعت لمزوّد الذكاء الاصطناعي (Google Gemini) عشان يرد عليك. /privacy للتفاصيل."""
 
 HELP = """*الأوامر:*
 /start — البداية
@@ -61,6 +74,7 @@ HELP = """*الأوامر:*
 /id — رقمك على تيليجرام
 /search كلمة — بحث في النت
 /video — فيديو شرح قصير (لو متفعل)
+/privacy — رسايلك بتروح فين
 
 *تقدر تبعتلي:*
 • كلام عادي وسؤال — أرد عليك بالعامية
@@ -161,7 +175,11 @@ def _wants_song(text: str) -> bool:
     t = (text or "").strip()
     if not t or len(t) > 200:
         return False
-    return any(hint in t.lower() for hint in MUSIC_HINTS)
+    low = t.lower()
+    if any(hint in low for hint in MUSIC_HINTS):
+        return True
+    words = t.split()
+    return low.startswith("بوت ") and len(words) <= 6 and "?" not in t and "؟" not in t
 
 
 def _wants_download(text: str) -> bool:
@@ -227,6 +245,16 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     return reply.text
 
 
+PRIVACY = """*رسايلك بتروح فين:*
+• كل رسالة بتتبعت لمزوّد الذكاء الاصطناعي (Google Gemini) عشان يرد عليك. ده أساس شغل البوت.
+• البوت بيحفظ آخر {memory} رسالة من محادثتك عشان يفتكر السياق. /reset بيمسحهم فورًا.
+• لو بعت ملف أو لينك، محتواه بيتبعت للمزوّد برضه عشان يتلخص.
+• إحنا مش بنبيع بياناتك ومبنشاركهاش مع حد تاني غير المزوّد اللي بيرد.
+• وقت الاستخدام المجاني، جوجل ممكن تستخدم الرسايل لتحسين موديلاتها. لو الاستخدام بقى مدفوع، جوجل مش بتستخدمها للتدريب.
+• متبعتش باسوردات أو أرقام كروت أو أي بيانات حساسة.
+• عايز تمسح كل حاجة؟ /reset."""
+
+
 # ------------------------------------------------------------------ الأوامر
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -243,6 +271,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         HELP.format(daily=settings.daily_msg_limit, files=settings.daily_file_limit,
                     search=settings.daily_search_limit, size=settings.max_file_mb),
     )
+
+
+async def cmd_privacy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    await _send(update.effective_message, PRIVACY.format(memory=settings.memory_turns))
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -380,7 +413,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _wants_download(text) and (media.first_url(text) or "mp3" in text.lower() or "mp4" in text.lower()):
         await _send(
             message,
-            "مش بعمل تنزيل من المنصات 🙂 لو الملف بتاعك انت، ابعتهولي هنا على طول وأنا أشتغل عليه.",
+            DOWNLOAD_REFUSAL,
         )
         return
 
@@ -523,7 +556,7 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _wants_download(message.caption or ""):
         await _send(
             message,
-            "مش بعمل تنزيل من المنصات 🙂 لو الملف بتاعك انت، ابعتهولي هنا على طول وأنا أشتغل عليه.",
+            DOWNLOAD_REFUSAL,
         )
         return
 
@@ -584,7 +617,7 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _wants_download(message.caption or ""):
         await _send(
             message,
-            "مش بعمل تنزيل من المنصات 🙂 لو الملف بتاعك انت، ابعتهولي هنا على طول وأنا أشتغل عليه.",
+            DOWNLOAD_REFUSAL,
         )
         return
     await _send(message, "الفيديوهات مش مدعومة دلوقتي. ابعتهولي كملف أو اكتبلي اللي محتاجه 🙏")
@@ -671,6 +704,7 @@ async def post_init(app: Application) -> None:
         BotCommand("help", "كل الأوامر والحدود"),
         BotCommand("search", "بحث في النت"),
         BotCommand("video", "فيديو شرح قصير"),
+        BotCommand("privacy", "رسايلك بتروح فين"),
         BotCommand("reset", "امسح ذاكرة المحادثة"),
         BotCommand("id", "رقمك على تيليجرام"),
     ]
@@ -684,6 +718,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("privacy", cmd_privacy))
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("stats", cmd_stats))

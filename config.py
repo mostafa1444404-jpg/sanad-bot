@@ -90,6 +90,7 @@ class Settings:
     bot_username: str
     request_timeout: int
     open_signup: bool
+    selftest: bool
 
     def public_summary(self) -> str:
         """ملخص آمن للإعدادات (مفيش أي مفاتيح)."""
@@ -149,5 +150,6 @@ def load() -> Settings:
         bot_username=_str("BOT_USERNAME", "sanad1_ai_bot").lstrip("@"),
         request_timeout=_int("REQUEST_TIMEOUT", 90),
         open_signup=_bool("OPEN_SIGNUP", True),
+        selftest=_bool("SELFTEST_ON_START", False),
     )
     return settings
