@@ -24,7 +24,7 @@ import time
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -183,7 +183,7 @@ def load() -> Settings:
         max_voice_seconds=_int("MAX_VOICE_SECONDS", 900),
         enable_search=_bool("ENABLE_SEARCH", True),
         enable_video=_bool("ENABLE_VIDEO", False),
-        memory_turns=_int("MEMORY_TURNS", 8),
+        memory_turns=_int("MEMORY_TURNS", 12),
         data_dir=_str("DATA_DIR", "./data"),
         port=_int("PORT", 8080),
         log_level=_str("LOG_LEVEL", "INFO").upper(),
@@ -339,7 +339,7 @@ def explain_system() -> str:
 # ======================================================================
 
 CAIRO = ZoneInfo("Africa/Cairo")
-KEEP_ROWS_PER_USER = 40  # نسيب آخر 60 سطر ونمسح الأقدم
+KEEP_ROWS_PER_USER = 0  # الذاكرة كلها بتتحفظ — بنبعت للموديل آخر كام رسالة بس
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
@@ -392,6 +392,52 @@ def init(data_dir: str) -> None:
                 videos   INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, day)
             );
+
+            CREATE TABLE IF NOT EXISTS group_settings (
+                chat_id    INTEGER PRIMARY KEY,
+                protected  INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS group_words (
+                chat_id INTEGER NOT NULL,
+                word    TEXT NOT NULL,
+                PRIMARY KEY (chat_id, word)
+            );
+
+            CREATE TABLE IF NOT EXISTS group_strikes (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                strikes INTEGER NOT NULL DEFAULT 0,
+                last_ts TEXT,
+                PRIMARY KEY (chat_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS notes (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                text       TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_notes_user ON notes(user_id, id);
+
+            CREATE TABLE IF NOT EXISTS cv_sessions (
+                user_id    INTEGER PRIMARY KEY,
+                step       INTEGER NOT NULL DEFAULT 0,
+                data       TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reminders (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                text       TEXT NOT NULL,
+                due_epoch  INTEGER NOT NULL,
+                sent       INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(sent, due_epoch);
+            CREATE INDEX IF NOT EXISTS idx_reminders_user ON reminders(user_id, sent);
 
             CREATE TABLE IF NOT EXISTS global_usage (
                 day   TEXT PRIMARY KEY,
@@ -467,13 +513,6 @@ def add_message(user_id: int, role: str, content: str) -> None:
             "INSERT INTO messages(user_id, role, content, ts) VALUES (?,?,?,?)",
             (user_id, role, content, now_iso()),
         )
-        db.execute(
-            """DELETE FROM messages
-               WHERE user_id = ? AND id NOT IN (
-                   SELECT id FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?
-               )""",
-            (user_id, user_id, KEEP_ROWS_PER_USER),
-        )
         db.commit()
 
 
@@ -484,6 +523,62 @@ def history(user_id: int, limit: int) -> list[tuple[str, str]]:
             (user_id, limit),
         ).fetchall()
     return [(r["role"], r["content"]) for r in reversed(rows)]
+
+
+STOP_WORDS = {
+    "انا", "انت", "انتي", "هو", "هي", "احنا", "هم", "على", "علي", "في", "من", "عن",
+    "مع", "كان", "كانت", "مش", "لا", "ايه", "إيه", "ليه", "ازاي", "إزاي", "امتى",
+    "اللي", "اللي", "بس", "كمان", "ده", "دي", "دا", "هنا", "هناك", "يا", "و",
+    "the", "and", "you", "are", "what", "how", "why", "was", "for", "with",
+}
+
+
+def memory_keywords(text: str, limit: int = 4) -> list[str]:
+    """أهم الكلمات في رسالة المستخدم — عشان ندور بيها في الكلام القديم."""
+    words = re.findall(r"[\w\u0600-\u06FF]{3,}", text or "")
+    picked: list[str] = []
+    for word in words:
+        low = word.lower()
+        if low in STOP_WORDS or low in picked:
+            continue
+        picked.append(low)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def search_old_messages(user_id: int, text: str, before_id: int,
+                        limit: int = 6) -> list[tuple[str, str]]:
+    """يدور في المحادثة القديمة اللي مش في آخر نافذة، ويرجّع اللي له علاقة."""
+    words = memory_keywords(text)
+    if not words or before_id <= 0:
+        return []
+    like = " OR ".join(["content LIKE ?"] * len(words))
+    params = [user_id, before_id] + [f"%{w}%" for w in words] + [limit]
+    with _lock:
+        rows = _db().execute(
+            f"""SELECT role, content FROM messages
+                WHERE user_id = ? AND id < ? AND ({like})
+                ORDER BY id DESC LIMIT ?""",
+            params,
+        ).fetchall()
+    return [(r["role"], r["content"]) for r in reversed(rows)]
+
+
+def last_message_id(user_id: int) -> int:
+    with _lock:
+        row = _db().execute(
+            "SELECT max(id) AS m FROM messages WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return int(row["m"] or 0) if row else 0
+
+
+def count_messages(user_id: int) -> int:
+    with _lock:
+        row = _db().execute(
+            "SELECT count(*) AS n FROM messages WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return int(row["n"] if row else 0)
 
 
 def clear_history(user_id: int) -> None:
@@ -1178,6 +1273,9 @@ FONT_DIR = Path(tempfile.gettempdir()) / "sanad-fonts"
 FONT_URLS = {
     "Tajawal-Regular.ttf": "https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Regular.ttf",
     "Tajawal-Bold.ttf": "https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Bold.ttf",
+    # خط السيرة الذاتية: فيه كل أشكال الحروف العربية المتصلة
+    "Plex-Regular.ttf": "https://github.com/google/fonts/raw/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf",
+    "Plex-Bold.ttf": "https://github.com/google/fonts/raw/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf",
 }
 BG_TOP = (13, 20, 38)
 BG_BOTTOM = (24, 38, 66)
@@ -1458,14 +1556,15 @@ WELCOME = """أهلاً بيك 👋
 ابعتلي:
 • أي سؤال أو كلام عادي وأنا أرد عليك
 • رسالة صوتية وأنا أكتبهالك وألخصهالك
-• ملف PDF أو صورة أو Word/Excel/PowerPoint وأنا ألخّصهولك
+• صورة صفحة من كتاب وأنا أشرحهالك وأحل المسائل
+• ملف PDF أو Word/Excel/PowerPoint وأنا ألخّصهولك
 • لينك وأنا أقراه وأقولك فيه إيه
+• «فكرني بكرة ٥» وأنا أفكرك في وقتها
 • /search وبعدها كلمة وأنا أدور في النت
-• /video (لو متفعل) وأنا أعملك فيديو شرح
 
 عندك *{daily}* رسالة في اليوم. /help فيه كل حاجة.
 
-رسايلك بتتبعت لمزوّد الذكاء الاصطناعي (Google Gemini) عشان يرد عليك. /privacy للتفاصيل."""
+رسايلك بتتبعت لمزوّد ذكاء اصطناعي عشان يرد عليك. /privacy للتفاصيل."""
 
 HELP = """*الأوامر:*
 /start — البداية
@@ -1473,14 +1572,25 @@ HELP = """*الأوامر:*
 /reset — يمسح ذاكرة المحادثة بتاعتك
 /id — رقمك على تيليجرام
 /search كلمة — بحث في النت
+/reminders — تذكيراتك الجاية
+/note نص — تحفظ ملاحظة
+/notes — ملاحظاتك
+/cv — سيرة ذاتية في ٦ أسئلة وأبعتهالك PDF
+/protect — حماية الجروب (للأدمن)
+/post — تنشر بوست في قناة (للأدمن)
+/remind نص — تذكير سريع
+/unremind رقم — تلغي تذكير
 /video — فيديو شرح قصير (لو متفعل)
 /privacy — رسايلك بتروح فين
 
 *تقدر تبعتلي:*
 • كلام عادي وسؤال — أرد عليك بالعامية
 • رسالة صوتية — أكتبهالك وألخصها وأقولك المطلوب
-• PDF / صورة / Word / PowerPoint / Excel — ألخصه
+• صورة صفحة من كتاب — أشرحها بالعامية وأحل المسائل اللي فيها
+• PDF / Word / PowerPoint / Excel — ألخصه
 • لينك — أقراه وألخصه
+• «فكرني بكرة ٥ أكلم محمد» — أفكرك في وقتها
+• /cv — سيرة ذاتية في ٦ أسئلة
 • أي سؤال محتاج معلومة حديثة — اكتبه عادي وأنا أدور عليه لو حسيت إنه محتاج
 
 *الحدود:*
@@ -1639,7 +1749,20 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     user = update.effective_user
 
     await _typing(context, message.chat_id)
-    history = history(user.id, settings.memory_turns * 2)
+    boundary = last_message_id(user.id)
+    recent = history(user.id, settings.memory_turns * 2)
+    history = recent
+    old = search_old_messages(user.id, prompt, boundary - settings.memory_turns * 2)
+    if old:
+        context_lines = []
+        for role, content in old:
+            who = "المستخدم" if role == "user" else "سند"
+            context_lines.append(f"{who}: {content[:300]}")
+        history = [
+            ("user", "(من كلام قديم بينكم — استخدمه بس لو له علاقة بالسؤال:\n"
+                     + "\n".join(context_lines) + ")"),
+            ("model", "تمام، فاكر."),
+        ] + recent
 
     try:
         reply = await chat(settings, system, history, prompt,
@@ -1663,11 +1786,11 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
 
 
 PRIVACY = """*رسايلك بتروح فين:*
-• كل رسالة بتتبعت لمزوّد الذكاء الاصطناعي (Google Gemini) عشان يرد عليك. ده أساس شغل البوت.
-• البوت بيحفظ آخر {memory} رسالة من محادثتك عشان يفتكر السياق. /reset بيمسحهم فورًا.
+• رسايلك بتتبعت لمزوّد ذكاء اصطناعي عشان يرد عليك. ده أساس شغل البوت.
+• البوت بيحفظ محادثتك كلها عنده عشان يفتكر السياق. /reset بيمسحها فورًا.
 • لو بعت ملف أو لينك، محتواه بيتبعت للمزوّد برضه عشان يتلخص.
 • إحنا مش بنبيع بياناتك ومبنشاركهاش مع حد تاني غير المزوّد اللي بيرد.
-• وقت الاستخدام المجاني، جوجل ممكن تستخدم الرسايل لتحسين موديلاتها. لو الاستخدام بقى مدفوع، جوجل مش بتستخدمها للتدريب.
+• حسب خطة الخدمة، الرسايل ممكن تتحفظ عند المزوّد فترة محدودة لتحسين الخدمة أو منع الإساءة. لو الاستخدام مدفوع، مش بتستخدم للتدريب.
 • متبعتش باسوردات أو أرقام كروت أو أي بيانات حساسة.
 • عايز تمسح كل حاجة؟ /reset."""
 
@@ -1678,7 +1801,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     user = update.effective_user
     touch_user(user.id, user.username, user.first_name)
-    await _send(update.effective_message, WELCOME.format(daily=settings.daily_msg_limit))
+    await update.effective_message.reply_text(
+        WELCOME.format(daily=settings.daily_msg_limit),
+        reply_markup=main_keyboard(),
+    )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1702,7 +1828,7 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     clear_history(update.effective_user.id)
-    await _send(update.effective_message, "مسحت ذاكرة المحادثة. نبدأ من الأول ✨")
+    await _send(update.effective_message, "مسحت كل ذاكرة المحادثة. نبدأ من الأول ✨")
 
 
 async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1832,6 +1958,17 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             message,
             DOWNLOAD_REFUSAL,
         )
+        return
+
+    if _wants_reminder(text):
+        async with _user_lock(user.id):
+            await _handle_reminder(update, context, text)
+        return
+
+    session = cv_get(user.id)
+    if session is not None:
+        async with _user_lock(user.id):
+            await _cv_step(update, context, session)
         return
 
     async with _user_lock(user.id):
@@ -2093,6 +2230,524 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _send(message, "الفيديوهات مش مدعومة دلوقتي. ابعتهولي كملف أو اكتبلي اللي محتاجه 🙏")
 
 
+
+# ------------------------------------------------------------------ ملاحظات
+
+def add_note(user_id: int, text: str) -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO notes(user_id, text, created_at) VALUES(?,?,?)",
+            (user_id, text[:1000], now_iso()),
+        )
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def list_notes(user_id: int, limit: int = 30) -> list[sqlite3.Row]:
+    return list(_db().execute(
+        "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit)
+    ).fetchall())
+
+
+def delete_note(user_id: int, note_id: int) -> bool:
+    with _lock:
+        cur = _db().execute("DELETE FROM notes WHERE id = ? AND user_id = ?", (note_id, user_id))
+        _db().commit()
+        return cur.rowcount > 0
+
+
+def count_notes(user_id: int) -> int:
+    row = _db().execute("SELECT count(*) AS n FROM notes WHERE user_id = ?", (user_id,)).fetchone()
+    return int(row["n"] if row else 0)
+
+
+async def cmd_note(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not await _gate(update, context):
+        return
+    text = " ".join(context.args or []).strip()
+    if not text:
+        await _send(message, "اكتب الملاحظة بعد الأمر، مثال:\n/note فكرة فيديو عن تنظيم الوقت")
+        return
+    if count_notes(user.id) >= 200:
+        await _send(message, "عندك ٢٠٠ ملاحظة، امسح شوية الأول (/notes) 🙏")
+        return
+    note_id = add_note(user.id, text)
+    bump(user.id, "msgs")
+    await _send(message, f"سجلتها ✅ (#{note_id})\n/notes بيوريك كل ملاحظاتك.")
+
+
+async def cmd_notes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    rows = list_notes(user.id)
+    if not rows:
+        await _send(message, "مفيش ملاحظات لسه.\nاكتب: /note أي حاجة عايز تحفظها")
+        return
+    lines = ["ملاحظاتك:"]
+    for row in rows:
+        lines.append(f"#{row['id']} — {row['text']}")
+    lines.append("\nلمسح واحدة: /delnote رقمها")
+    body = "\n".join(lines)
+    if len(body) > 3800:
+        body = body[:3800] + "\n… (في ملاحظات كتير، امسح القديم)"
+    await _send(message, body)
+
+
+async def cmd_delnote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    args = context.args or []
+    if not args or not args[0].lstrip("#").isdigit():
+        await _send(message, "اكتب رقم الملاحظة، مثال: /delnote 3")
+        return
+    if delete_note(user.id, int(args[0].lstrip("#"))):
+        await _send(message, "مسحتها ✅")
+    else:
+        await _send(message, "مفيش ملاحظة بالرقم ده عندك. /notes بيوريك اللي موجود.")
+
+
+
+# ======================================================================
+# حماية الجروبات
+# ======================================================================
+
+LINK_PATTERNS = (
+    "http://", "https://", "t.me/", "telegram.me/", "wa.me/", "whatsapp.com/",
+    "www.", ".com/", ".net/", ".org/", ".link/", ".xyz/", ".info/",
+)
+
+ADMIN_STATUSES = ("administrator", "creator", "owner")
+
+
+def group_protected(chat_id: int) -> dict | None:
+    row = _db().execute(
+        "SELECT * FROM group_settings WHERE chat_id = ? AND protected = 1", (chat_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def set_group_protected(chat_id: int, on: bool) -> None:
+    with _lock:
+        _db().execute(
+            "INSERT INTO group_settings(chat_id, protected, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET protected=excluded.protected, updated_at=excluded.updated_at",
+            (chat_id, 1 if on else 0, now_iso()),
+        )
+        _db().commit()
+
+
+def add_group_word(chat_id: int, word: str) -> None:
+    with _lock:
+        _db().execute(
+            "INSERT OR IGNORE INTO group_words(chat_id, word) VALUES(?,?)",
+            (chat_id, word.strip().lower()[:60]),
+        )
+        _db().commit()
+
+
+def del_group_word(chat_id: int, word: str) -> bool:
+    with _lock:
+        cur = _db().execute(
+            "DELETE FROM group_words WHERE chat_id = ? AND word = ?",
+            (chat_id, word.strip().lower()[:60]),
+        )
+        _db().commit()
+        return cur.rowcount > 0
+
+
+def group_words(chat_id: int) -> list[str]:
+    rows = _db().execute(
+        "SELECT word FROM group_words WHERE chat_id = ? ORDER BY word", (chat_id,)
+    ).fetchall()
+    return [r["word"] for r in rows]
+
+
+def add_strike(chat_id: int, user_id: int) -> int:
+    with _lock:
+        db = _db()
+        db.execute(
+            "INSERT INTO group_strikes(chat_id, user_id, strikes, last_ts) VALUES(?,?,1,?) "
+            "ON CONFLICT(chat_id, user_id) DO UPDATE SET strikes = strikes + 1, last_ts = excluded.last_ts",
+            (chat_id, user_id, now_iso()),
+        )
+        row = db.execute(
+            "SELECT strikes FROM group_strikes WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        ).fetchone()
+        db.commit()
+    return int(row["strikes"] if row else 1)
+
+
+def reset_strikes(chat_id: int, user_id: int) -> None:
+    with _lock:
+        _db().execute(
+            "DELETE FROM group_strikes WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)
+        )
+        _db().commit()
+
+
+def strikes_of(chat_id: int, user_id: int) -> int:
+    row = _db().execute(
+        "SELECT strikes FROM group_strikes WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)
+    ).fetchone()
+    return int(row["strikes"] if row else 0)
+
+
+async def is_chat_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
+    try:
+        member = await context.bot.get_chat_member(chat_id, user_id)
+    except TelegramError as exc:
+        log.warning("get_chat_member failed: %s", exc)
+        return False
+    status = getattr(member, "status", "")
+    return str(status).lower().split(".")[-1] in ADMIN_STATUSES
+
+
+def _violation(message, words: list[str]) -> str | None:
+    """بيرجع سبب المخالفة أو None."""
+    text = ((message.text or "") + " " + (message.caption or "")).lower()
+    if not text.strip():
+        return None
+    for pattern in LINK_PATTERNS:
+        if pattern in text:
+            return "لينك"
+    for word in words:
+        if word and word in text:
+            return f"كلمة ممنوعة ({word})"
+    entities = (message.entities or []) + (message.caption_entities or [])
+    for entity in entities:
+        kind = str(getattr(entity, "type", ""))
+        if kind.endswith("url") or kind.endswith("text_link"):
+            return "لينك"
+    return None
+
+
+_FLOOD: dict[tuple[int, int], list[float]] = {}
+
+
+def _flooding(chat_id: int, user_id: int, window: float = 8.0, limit: int = 6) -> bool:
+    now = time.monotonic()
+    key = (chat_id, user_id)
+    stamps = [t for t in _FLOOD.get(key, []) if now - t < window]
+    stamps.append(now)
+    _FLOOD[key] = stamps[-10:]
+    return len(stamps) >= limit
+
+
+async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """أول هاندلر في الجروبات: يشيل اللينكات والسبام ويحاسب اللي بيخرب."""
+    from telegram.ext import ApplicationHandlerStop
+
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if message is None or chat is None or user is None:
+        return
+    if user.is_bot:
+        return
+
+    settings = group_protected(chat.id)
+    if not settings:
+        return
+    if await is_chat_admin(context, chat.id, user.id):
+        return
+
+    words = group_words(chat.id)
+    reason = _violation(message, words)
+    if reason is None and _flooding(chat.id, user.id):
+        reason = "سبام"
+    if reason is None:
+        return
+
+    try:
+        await message.delete()
+    except TelegramError as exc:
+        log.warning("group delete failed (البوت أدمن؟): %s", exc)
+
+    strikes = add_strike(chat.id, user.id)
+    name = user.first_name or "صاحبنا"
+    try:
+        if strikes >= 5:
+            await context.bot.ban_chat_member(chat.id, user.id)
+            await context.bot.send_message(chat.id, f"اتطرد {name} بعد ٥ مخالفات 🚫")
+        elif strikes >= 3:
+            from telegram import ChatPermissions
+            until = int(time.time()) + 3600
+            await context.bot.restrict_chat_member(
+                chat.id, user.id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=until,
+            )
+            await context.bot.send_message(
+                chat.id, f"اتكتم {name} ساعة — المخالفة رقم {strikes} ({reason})."
+            )
+        else:
+            await context.bot.send_message(
+                chat.id,
+                f"ممنوع {reason} هنا يا {name} 🙏 (مخالفة {strikes} من ٣)",
+            )
+    except TelegramError as exc:
+        log.warning("group action failed: %s", exc)
+
+    raise ApplicationHandlerStop
+
+
+async def cmd_protect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await _send(message, "الأمر ده للجروبات بس.")
+        return
+    if not await is_chat_admin(context, chat.id, user.id):
+        await _send(message, "الأمر ده لأدمن الجروب بس 🔒")
+        return
+    set_group_protected(chat.id, True)
+    await _send(
+        message,
+        "الحماية شغالة ✅\n"
+        "هشيل أي لينك أو كلمة ممنوعة، وأي حد يخالف ٣ مرات يتكتم ساعة، و٥ مرات يتطرد.\n"
+        "لازم أكون أدمن هنا عشان أقدر أمسح الرسايل.\n"
+        "كلمات ممنوعة: /block كلمة — تشوفهم: /blocked — توقف: /unprotect",
+    )
+
+
+async def cmd_unprotect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await _send(message, "الأمر ده للجروبات بس.")
+        return
+    if not await is_chat_admin(context, chat.id, user.id):
+        await _send(message, "الأمر ده لأدمن الجروب بس 🔒")
+        return
+    set_group_protected(chat.id, False)
+    await _send(message, "قفلت الحماية. لو عايز ترجعها: /protect")
+
+
+async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await _send(message, "الأمر ده للجروبات بس.")
+        return
+    if not await is_chat_admin(context, chat.id, user.id):
+        await _send(message, "الأمر ده لأدمن الجروب بس 🔒")
+        return
+    word = " ".join(context.args or []).strip()
+    if not word:
+        await _send(message, "اكتب الكلمة بعد الأمر، مثال: /block قرض")
+        return
+    add_group_word(chat.id, word)
+    await _send(message, f"ضفت «{word}» للكلمات الممنوعة ✅")
+
+
+async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await _send(message, "الأمر ده للجروبات بس.")
+        return
+    if not await is_chat_admin(context, chat.id, user.id):
+        await _send(message, "الأمر ده لأدمن الجروب بس 🔒")
+        return
+    word = " ".join(context.args or []).strip()
+    if not word:
+        await _send(message, "اكتب الكلمة بعد الأمر، مثال: /unblock قرض")
+        return
+    if del_group_word(chat.id, word):
+        await _send(message, f"شلت «{word}» من القائمة ✅")
+    else:
+        await _send(message, "الكلمة دي مش في القائمة. /blocked بيوريك اللي موجود.")
+
+
+async def cmd_blocked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await _send(message, "الأمر ده للجروبات بس.")
+        return
+    if not await is_chat_admin(context, chat.id, user.id):
+        await _send(message, "الأمر ده لأدمن الجروب بس 🔒")
+        return
+    words = group_words(chat.id)
+    state = "شغالة ✅" if group_protected(chat.id) else "مقفولة ❌"
+    if not words:
+        await _send(message, f"الحماية {state}.\nمفيش كلمات ممنوعة لسه — ضيف بـ/block كلمة")
+        return
+    await _send(message, f"الحماية {state}.\nالكلمات الممنوعة:\n• " + "\n• ".join(words))
+
+
+async def cmd_forgive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await _send(message, "الأمر ده للجروبات بس.")
+        return
+    if not await is_chat_admin(context, chat.id, user.id):
+        await _send(message, "الأمر ده لأدمن الجروب بس 🔒")
+        return
+    target = message.reply_to_message
+    if target is None or target.from_user is None:
+        await _send(message, "ردّ على رسالة الشخص وهو هيتصفح.")
+        return
+    reset_strikes(chat.id, target.from_user.id)
+    await _send(message, f"مسحت مخالفات {target.from_user.first_name} ✅")
+
+
+# ======================================================================
+# النشر في قناة
+# ======================================================================
+
+async def cmd_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if user is None or message is None:
+        return
+
+    args = list(context.args or [])
+    target: int | str = chat.id
+    if args and (args[0].startswith("@") or args[0].lstrip("-").isdigit()):
+        raw = args.pop(0)
+        target = raw if raw.startswith("@") else int(raw)
+
+    text = " ".join(args).strip()
+    source = message.reply_to_message
+    if not text and source is not None:
+        text = (source.text or source.caption or "").strip()
+    if not text and source is None:
+        await _send(message, "اكتب البوست بعد الأمر، مثال:\n/post @قناتي بوست جديد النهاردة")
+        return
+
+    if not await is_chat_admin(context, target, user.id):
+        await _send(message, "مش مسموحلك تنشر هناك — لازم تكون أدمن في القناة 🔒")
+        return
+    bot_id = context.bot.id
+    if not await is_chat_admin(context, target, bot_id):
+        await _send(message, "أنا نفسي مش أدمن في القناة دي، فمش قادر أنشر. ضيفني أدمن الأول 🙏")
+        return
+
+    try:
+        if source is not None and (source.photo or source.video or source.document):
+            await context.bot.copy_message(
+                chat_id=target,
+                from_chat_id=source.chat_id,
+                message_id=source.message_id,
+                caption=text[:1000],
+            )
+        else:
+            await context.bot.send_message(target, text[:4000])
+    except TelegramError as exc:
+        log.warning("post failed: %s", exc)
+        await _send(message, f"مقدرتش أنشر: {exc}")
+        return
+
+    await _send(message, "اتنشر ✅")
+
+
+
+# ------------------------------------------------------------------ أزرار الشات
+
+BTN_VOICE = "🎤 فويس نوت"
+BTN_PHOTO = "📸 صورة من كتاب"
+BTN_REMIND = "⏰ فكرني"
+BTN_CV = "📄 سيرة ذاتية"
+BTN_ASK = "🔍 اسألني أي حاجة"
+BTN_SONG = "🎵 أغنية"
+BTN_GROUP = "🛡️ حماية جروب"
+BTN_SETTINGS = "⚙️ الإعدادات"
+
+KEYBOARD_ROWS = (
+    (BTN_VOICE, BTN_PHOTO),
+    (BTN_REMIND, BTN_CV),
+    (BTN_ASK, BTN_SONG),
+    (BTN_GROUP, BTN_SETTINGS),
+)
+
+BTN_HINTS = {
+    BTN_VOICE: (
+        "🎤 ابعتلي فويس نوت وأنا أعمل ٣ حاجات: أكتب اللي قلته، ألخصه في ٣ سطور، "
+        "وأقولك إيه المطلوب منك. ابعت التسجيل دلوقتي 👇"
+    ),
+    BTN_PHOTO: (
+        "📸 صوّر صفحة من كتاب أو مذكرة وابعتها، وأنا أشرحها بالعامية "
+        "وأحل أي مسألة فيها خطوة بخطوة."
+    ),
+    BTN_REMIND: (
+        "⏰ اكتب التذكير كده:\n"
+        "فكرني بكرة ٥ أكلم محمد\n"
+        "فكرني بعد ساعة\n"
+        "فكرني الجمعة الصبح ٩ رياضة\n\n"
+        "/reminders بيوريك تذكيراتك، و/unremind رقم بيلغي واحد."
+    ),
+    BTN_CV: "📄 تمام، هنسألك ٦ أسئلة قصيرة وبعدها أعملك سيرة ذاتية PDF. جاهز؟ اكتب /cv",
+    BTN_ASK: "🔍 اكتب سؤالك أو أي حاجة في دماغك وأنا أرد عليك. وممكن تبعت ملف أو لينك كمان.",
+    BTN_SONG: "🎵 اكتب اسم الأغنية والمطرب وأنا أدور عليها وأديك لينكات المنصات (يوتيوب، سبوتيفاي، أبل، ساوند كلاود، أنغامي).",
+    BTN_GROUP: (
+        "🛡️ أوامر حماية الجروب (للأدمن بس):\n"
+        "/protect — تشغّل الحماية\n"
+        "/unprotect — توقفها\n"
+        "/block كلمة — تضيف كلمة ممنوعة\n"
+        "/blocked — تشوف القائمة\n"
+        "/forgive — تمسح مخالفات واحد (بالرد على رسالته)\n\n"
+        "ضيفني أدمن في الجروب الأول عشان أقدر أمسح الرسايل."
+    ),
+}
+
+
+def main_keyboard():
+    from telegram import KeyboardButton, ReplyKeyboardMarkup
+
+    rows = [[KeyboardButton(text) for text in row] for row in KEYBOARD_ROWS]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+async def _send_settings_hint(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    user = update.effective_user
+    used = usage(user.id)
+    await _send(
+        update.effective_message,
+        "⚙️ حسابك عندي:\n"
+        f"• رسايل النهاردة: {used['msgs']} من {settings.daily_msg_limit}\n"
+        f"• ملفات النهاردة: {used['files']} من {settings.daily_file_limit}\n"
+        f"• تذكيرات مفتوحة: {count_pending_reminders(user.id)} من ٢٠\n"
+        f"• ملاحظات: {count_notes(user.id)}\n\n"
+        "الأوامر: /help كل حاجة، /reset يمسح ذاكرة المحادثة، /privacy رسايلك بتروح فين.",
+    )
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """أزرار الكيبورد تحت الشات — كل زرار بيقول للمستخدم يعمل إيه."""
+    from telegram.ext import ApplicationHandlerStop
+
+    message = update.effective_message
+    text = (message.text or "").strip()
+    user = update.effective_user
+
+    if text == BTN_CV:
+        await cmd_cv(update, context)
+        raise ApplicationHandlerStop
+    if text == BTN_SETTINGS:
+        if not await _gate(update, context):
+            raise ApplicationHandlerStop
+        await _send_settings_hint(update, context)
+        raise ApplicationHandlerStop
+    if text in BTN_HINTS:
+        if not await _gate(update, context):
+            raise ApplicationHandlerStop
+        await _send(message, BTN_HINTS[text])
+        raise ApplicationHandlerStop
+
+
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """فويس نوت → نص مكتوب + ملخص ٣ سطور + المطلوب."""
     settings = _settings(context)
@@ -2142,6 +2797,646 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # -------------------------------------------------------------------- الفيديو
+
+# ======================================================================
+# التذكيرات
+# ======================================================================
+
+REMIND_HINTS = ("فكرني", "فكّرني", "فكرنى", "ذكرني", "ذكرنى", "فكرنى", "remind me", "remind")
+REMIND_SYSTEM = """انت بتفهم أوامر التذكير بالعامية المصرية.
+هتاخد الوقت الحالي بتوقيت القاهرة ورسالة المستخدم، وترجّع JSON بس:
+{"due": "YYYY-MM-DDTHH:MM:SS", "text": "نص التذكير"}
+قواعد:
+- الوقت بتوقيت القاهرة (Africa/Cairo) ومن غير أي حرف زيادة في التاريخ.
+- "بكرة" = اليوم اللي بعد النهاردة. "النهاردة" = نفس اليوم.
+- "الساعة ٥" من غير صباح/مساء: لو الوقت الحالي قبل ٥ الفجر خليها ٥ العصر، ولو الوقت الحالي بعد ٥ الفجر وقبل ٥ العصر خليها ٥ العصر، ولو بعد ٥ العصر خليها ٥ بكرة الصبح.
+- "بعد ساعة" / "بعد نص ساعة" / "بعد ٢٠ دقيقة" = من دلوقتي.
+- "text" يبقى الحاجة اللي المفروض تفكّره بيها، قصيرة، من غير كلمة «فكرني» ولا الوقت.
+- لو مفيش وقت مفهوم خالص رد: {"due": null, "text": null}
+- ردك JSON بس، مفيش أي كلام قبله أو بعده."""
+
+
+def add_reminder(user_id: int, text: str, due_epoch: int) -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO reminders(user_id, text, due_epoch, sent, created_at) VALUES(?,?,?,0,?)",
+            (user_id, text, due_epoch, now_iso()),
+        )
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def pending_reminders(user_id: int, limit: int = 10) -> list[sqlite3.Row]:
+    return list(_db().execute(
+        "SELECT * FROM reminders WHERE user_id = ? AND sent = 0 ORDER BY due_epoch LIMIT ?",
+        (user_id, limit),
+    ).fetchall())
+
+
+def count_pending_reminders(user_id: int) -> int:
+    row = _db().execute(
+        "SELECT count(*) AS n FROM reminders WHERE user_id = ? AND sent = 0", (user_id,)
+    ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def due_reminders(now_epoch: int, limit: int = 20) -> list[sqlite3.Row]:
+    return list(_db().execute(
+        "SELECT * FROM reminders WHERE sent = 0 AND due_epoch <= ? ORDER BY due_epoch LIMIT ?",
+        (now_epoch, limit),
+    ).fetchall())
+
+
+def mark_reminder_sent(reminder_id: int) -> None:
+    with _lock:
+        _db().execute("UPDATE reminders SET sent = 1 WHERE id = ?", (reminder_id,))
+        _db().commit()
+
+
+def cancel_reminder(user_id: int, reminder_id: int) -> bool:
+    with _lock:
+        cur = _db().execute(
+            "UPDATE reminders SET sent = 1 WHERE id = ? AND user_id = ? AND sent = 0",
+            (reminder_id, user_id),
+        )
+        _db().commit()
+        return cur.rowcount > 0
+
+
+AR_DAYS = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
+AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو",
+             "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+
+
+def human_when(dt: datetime) -> str:
+    """«بكرة الساعة ٥ العصر» أو «الجمعة ١٩ ديسمبر الساعة ٩ الصبح»."""
+    dt = dt.astimezone(CAIRO)
+    now = datetime.now(CAIRO)
+    days = (dt.date() - now.date()).days
+    hour = dt.hour
+    if hour < 12:
+        part = "الصبح" if hour < 9 else "قبل الضهر"
+    elif hour < 16:
+        part = "الضهر"
+    elif hour < 19:
+        part = "العصر"
+    else:
+        part = "بالليل"
+    hour12 = hour % 12 or 12
+    clock = f"{hour12}:{dt.minute:02d} {part}" if dt.minute else f"{hour12} {part}"
+    if days == 0:
+        day = "النهاردة"
+    elif days == 1:
+        day = "بكرة"
+    elif days == 2:
+        day = "بعد بكرة"
+    else:
+        day = f"{AR_DAYS[dt.weekday()]} {dt.day} {AR_MONTHS[dt.month - 1]}"
+    return f"{day} الساعة {clock}"
+
+
+DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+WEEKDAYS = {
+    "الاثنين": 0, "الاتنين": 0, "الثلاثاء": 1, "التلات": 1, "الثلاث": 1,
+    "الأربعاء": 2, "الاربع": 2, "الخميس": 3, "الجمعة": 4, "الجمعه": 4,
+    "السبت": 5, "الأحد": 6, "الاحد": 6,
+}
+
+AM_HINTS = ("صبح", "فجر", "صباح", "صباحا", "صباحًا", "ص")
+PM_HINTS = ("ليل", "عصر", "ضهر", "ظهر", "مساء", "مساءً", "م")
+HINT_WORDS = r"(?:ص|م|صبح|صباح|صباحا|صباحًا|ليل|مساء|مساءً|عصر|ضهر|ظهر|فجر)"
+
+
+def _clean_note(text: str) -> str:
+    note = re.sub(r"^(يا\s+)?(سند[،,]?\s*)?", "", text)
+    note = re.sub(r"^(فكرني|فكّرني|فكرنى|ذكرني|ذكرنى|remind me|remind)\s*", "", note, flags=re.I)
+    note = re.sub(r"^(الساعة|الساعه|الساعه|الساعة)\s*", "", note)
+    note = re.sub(r"\b" + HINT_WORDS + r"\b", " ", note)
+    note = re.sub(r"\s+", " ", note).strip(" .،,-:؛")
+    return note[:200] if len(note) >= 2 else "تذكير"
+
+
+def _parse_reminder_local(text: str) -> tuple[int, str] | None:
+    """محلل بسيط من غير موديل — للأشكال الشائعة زي «بكرة ٥» و«بعد ساعة»."""
+    body = (text or "").translate(DIGITS)
+    # نوحّد كلمات الوقت عشان الشكلين «الصبح ٩» و«٩ الصبح» يتقروا زي بعض
+    body = re.sub(r"بالصبح|الصبح|صباحًا|صباحا", " صبح ", body)
+    body = re.sub(r"بالليل|الليل", " ليل ", body)
+    body = re.sub(r"بالعصر|العصر", " عصر ", body)
+    body = re.sub(r"بالضهر|بالظهر|الضهر|الظهر", " ضهر ", body)
+    body = re.sub(r"بالفجر|الفجر", " فجر ", body)
+    now = datetime.now(CAIRO)
+    leftover = body
+    target: datetime | None = None
+
+    # --- بعد قد إيه؟ (وقت نسبي)
+    offsets = (
+        (r"بعد\s+ربع\s*(?:ساعة|ساعه)", 15),
+        (r"بعد\s+(?:نص|نصف)\s*(?:ساعة|ساعه)", 30),
+        (r"بعد\s+ساعتين", 120),
+        (r"بعد\s+(?:ساعة|ساعه)(?!\s*\d)", 60),
+    )
+    for pattern, minutes in offsets:
+        m = re.search(pattern, leftover)
+        if m:
+            target = now + timedelta(minutes=minutes)
+            leftover = leftover.replace(m.group(0), " ")
+            break
+    if target is None:
+        m = re.search(r"بعد\s+(\d{1,3})\s*(?:دقيقة|دقيقه|دقايق|دقائق|دق)\b", leftover)
+        if m:
+            target = now + timedelta(minutes=int(m.group(1)))
+            leftover = leftover.replace(m.group(0), " ")
+    if target is None:
+        m = re.search(r"بعد\s+(\d{1,2})\s*(?:ساعة|ساعه|ساعات)\b", leftover)
+        if m:
+            target = now + timedelta(hours=int(m.group(1)))
+            leftover = leftover.replace(m.group(0), " ")
+
+    # --- أنهي يوم؟
+    day_shift: int | None = None
+    weekday: int | None = None
+    for word, shift in (("بعد بكرة", 2), ("بعد بكره", 2), ("بكرة", 1), ("بكره", 1),
+                        ("غدا", 1), ("غدًا", 1), ("النهاردة", 0), ("النهارده", 0), ("اليوم", 0)):
+        if word in leftover:
+            day_shift = shift
+            leftover = leftover.replace(word, " ")
+            break
+    if day_shift is None:
+        for word, index in WEEKDAYS.items():
+            if word in leftover:
+                weekday = index
+                leftover = leftover.replace(word, " ")
+                break
+
+    # --- الساعة كام؟
+    hour: int | None = None
+    minute = 0
+    m = re.search(r"(?:الساعة|الساعه|ساعة)\s*(\d{1,2})(?::(\d{2}))?", leftover)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2) or 0)
+        leftover = leftover.replace(m.group(0), " ")
+    if hour is None:
+        m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*" + HINT_WORDS + r"\b", leftover)
+        if m:
+            hour, minute = int(m.group(1)), int(m.group(2) or 0)
+            marker = m.group(0)
+            if any(h in marker for h in PM_HINTS) and hour < 12:
+                hour += 12
+            if "ص" in marker and hour == 12:
+                hour = 0
+            leftover = leftover.replace(m.group(0), " ")
+    if hour is None:
+        m = re.search(r"\b" + HINT_WORDS + r"\s*(\d{1,2})(?::(\d{2}))?\b", leftover)
+        if m:
+            hour, minute = int(m.group(2)), int(m.group(3) or 0)
+            if m.group(1) in PM_HINTS and hour < 12:
+                hour += 12
+            leftover = leftover.replace(m.group(0), " ")
+    if hour is None:
+        m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\b", leftover)
+        if m and 0 < int(m.group(1)) <= 12:
+            hour, minute = int(m.group(1)), int(m.group(2) or 0)
+            if 1 <= hour <= 11:
+                hour += 12  # «بكرة ٥» = ٥ العصر
+            leftover = leftover.replace(m.group(0), " ")
+
+    # --- نجمّع اليوم والوقت
+    if target is None:
+        if hour is None:
+            if day_shift is not None:
+                target = now + timedelta(days=day_shift)
+            elif weekday is not None:
+                ahead = (weekday - now.weekday()) % 7 or 7
+                target = now + timedelta(days=ahead)
+            else:
+                return None
+        else:
+            day = now.date()
+            if day_shift:
+                day = (now + timedelta(days=day_shift)).date()
+            elif weekday is not None:
+                ahead = (weekday - now.weekday()) % 7
+                day = (now + timedelta(days=ahead)).date()
+            candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=CAIRO)
+            if candidate <= now:
+                candidate += timedelta(days=1)
+            target = candidate
+
+    return int(target.timestamp()), _clean_note(leftover)
+
+
+async def parse_reminder(settings: Settings, text: str) -> tuple[int, str] | None:
+    """يفهم التذكير بالموديل، ولو الموديل وقع يرجع للمحلل البسيط."""
+    now = datetime.now(CAIRO)
+    prompt = (
+        f"الوقت الحالي: {now.strftime('%Y-%m-%d %H:%M')} (توقيت القاهرة، "
+        f"{AR_DAYS[now.weekday()]})\nرسالة المستخدم: {text}"
+    )
+    try:
+        reply = await chat(settings, REMIND_SYSTEM, [], prompt, max_tokens=200)
+        data = _extract_json(reply.text)
+        due = data.get("due")
+        note = (data.get("text") or "").strip()
+        if due and note:
+            when = datetime.fromisoformat(str(due).replace("Z", "")).replace(tzinfo=CAIRO)
+            epoch = int(when.timestamp())
+            if time.time() < epoch <= time.time() + 60 * 60 * 24 * 365:
+                return epoch, note[:200]
+    except (LLMError, ValueError, KeyError) as exc:
+        log.warning("reminder parse failed: %s", exc)
+    return _parse_reminder_local(text)
+
+
+def _wants_reminder(text: str) -> bool:
+    low = (text or "").lower().strip()
+    if not low or len(low) > 300:
+        return False
+    return any(hint in low for hint in REMIND_HINTS)
+
+
+async def _handle_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+
+    if count_pending_reminders(user.id) >= 20:
+        await _send(message, "عندك ٢٠ تذكير مفتوح. خلّص واحد منهم الأول (/reminders) 🙏")
+        return
+
+    await _typing(context, message.chat_id)
+    parsed = await parse_reminder(settings, text)
+    if parsed is None:
+        await _send(
+            message,
+            "مش فاهم امتى أفكرك 😅 اكتبها كده:\n"
+            "فكرني بكرة ٥\nفكرني بعد ساعة\nفكرني الجمعة الصبح ٩ أكلم محمد",
+        )
+        return
+
+    epoch, note = parsed
+    reminder_id = add_reminder(user.id, note, epoch)
+    when = datetime.fromtimestamp(epoch, CAIRO)
+    add_message(user.id, "user", text)
+    add_message(user.id, "model", f"(اتسجل تذكير #{reminder_id}: {note} — {when.isoformat()})")
+    bump(user.id, "msgs")
+    bump_global_calls(1)
+    await _send(
+        message,
+        f"تمام ✅ هفكرك: {note}\n{human_when(when)}\n\n"
+        f"لو عايز تلغي التذكير اكتب /unremind {reminder_id}",
+    )
+
+
+async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not await _gate(update, context):
+        return
+    text = " ".join(context.args or []).strip()
+    if not text:
+        await _send(message, "اكتب التذكير بعد الأمر، مثال:\n/remind بكرة ٥ أكلم محمد")
+        return
+    await _handle_reminder(update, context, f"فكرني {text}")
+
+
+async def cmd_reminders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    rows = pending_reminders(user.id, 20)
+    if not rows:
+        await _send(message, "مفيش تذكيرات مفتوحة عندك.\nاكتب: فكرني بكرة ٥ أكلم محمد")
+        return
+    lines = ["تذكيراتك الجاية:"]
+    for row in rows:
+        when = datetime.fromtimestamp(int(row["due_epoch"]), CAIRO)
+        lines.append(f"#{row['id']} — {human_when(when)}: {row['text']}")
+    lines.append("\nلإلغاء واحد: /unremind رقمه")
+    await _send(message, "\n".join(lines))
+
+
+async def cmd_unremind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    args = context.args or []
+    if not args or not args[0].lstrip("#").isdigit():
+        await _send(message, "اكتب رقم التذكير، مثال: /unremind 3\n(/reminders بيوريك الأرقام)")
+        return
+    if cancel_reminder(user.id, int(args[0].lstrip("#"))):
+        await _send(message, "تمام، شلت التذكير ده ✅")
+    else:
+        await _send(message, "مفيش تذكير بالرقم ده عندك. /reminders بيوريك اللي موجود.")
+
+
+async def reminder_loop(app: Application) -> None:
+    """كل ٢٠ ثانية يشوف التذكيرات اللي وقتها جه ويبعتها."""
+    await asyncio.sleep(8)
+    while True:
+        try:
+            for row in due_reminders(int(time.time())):
+                when = datetime.fromtimestamp(int(row["due_epoch"]), CAIRO)
+                late = int(time.time()) - int(row["due_epoch"])
+                body = f"⏰ تذكير: {row['text']}"
+                if late > 15 * 60:
+                    body += f"\n(كان المفروض أفكرك {human_when(when)} — الخدمة كانت نايمة، آسف على التأخير)"
+                try:
+                    await app.bot.send_message(int(row["user_id"]), body)
+                except TelegramError as exc:
+                    log.warning("reminder %s send failed: %s", row["id"], exc)
+                mark_reminder_sent(int(row["id"]))
+                log.info("reminder %s sent to %s", row["id"], row["user_id"])
+        except Exception as exc:  # noqa: BLE001
+            log.exception("reminder loop error: %s", exc)
+        await asyncio.sleep(20)
+
+
+# ======================================================================
+# السيرة الذاتية
+# ======================================================================
+
+CV_QUESTIONS: tuple[tuple[str, str], ...] = (
+    ("name", "١) اكتبلي اسمك بالكامل زي ما تحب يظهر في السيرة الذاتية."),
+    ("job", "٢) بتشتغل إيه دلوقتي أو آخر شغلانة عملتها؟ ولو عندك سنين خبرة اكتبها."),
+    ("edu", "٣) التعليم: المدرسة أو الجامعة، الكلية أو التخصص، وسنة التخرج."),
+    ("skills", "٤) المهارات: اكتب اللي بتعرفه كله في سطر واحد، افصل بينهم بفاصلة."),
+    ("langs", "٥) اللغات: اكتب اللغات اللي بتتكلمها ومستوى كل واحدة (مبتدئ / كويس / ممتاز)."),
+    ("project", "٦) حاجة عملتها وبتفتخر بيها — مشروع أو إنجاز أو شغل تطوعي. لو مفيش اكتب «مفيش»."),
+)
+
+CV_BUILD_SYSTEM = """انت كاتب سير ذاتية محترف بتكتب بالعربي الفصيح البسيط.
+هتاخد بيانات شخص في JSON وتطلع سيرة ذاتية منسقة.
+ردّك لازم يبقى JSON بس، بالشكل ده بالحرف:
+{"name": "الاسم", "headline": "جملة واحدة تعريفية بالشغل أو الهدف المهني", "sections": [{"title": "الخبرة", "items": ["سطر", "سطر"]}, {"title": "التعليم", "items": ["سطر"]}, {"title": "المهارات", "items": ["سطر"]}, {"title": "اللغات", "items": ["سطر"]}, {"title": "مشروع", "items": ["سطر"]}]}
+قواعد:
+- استخدم البيانات اللي اتقالت بس. ممنوع تخترع شغل أو شهادة أو رقم.
+- لو حاجة ناقصة، سيبها برّه خالص.
+- كل عنصر قصير (سطر واحد) ومكتوب بصيغة مهنية.
+- رتّب الأقسام: الخبرة، التعليم، المهارات، اللغات، مشروع (اللي موجود بس).
+- من غير أي كلام قبل أو بعد الـJSON."""
+
+
+def cv_get(user_id: int) -> dict | None:
+    row = _db().execute("SELECT step, data FROM cv_sessions WHERE user_id = ?", (user_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        data = json.loads(row["data"] or "{}")
+    except json.JSONDecodeError:
+        data = {}
+    return {"step": int(row["step"]), "data": data}
+
+
+def cv_save(user_id: int, step: int, data: dict) -> None:
+    with _lock:
+        _db().execute(
+            "INSERT INTO cv_sessions(user_id, step, data, updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET step=excluded.step, data=excluded.data, updated_at=excluded.updated_at",
+            (user_id, step, json.dumps(data, ensure_ascii=False), now_iso()),
+        )
+        _db().commit()
+
+
+def cv_clear(user_id: int) -> None:
+    with _lock:
+        _db().execute("DELETE FROM cv_sessions WHERE user_id = ?", (user_id,))
+        _db().commit()
+
+
+async def cv_content(settings: Settings, data: dict) -> dict:
+    reply = await chat(
+        settings, CV_BUILD_SYSTEM, [],
+        "بيانات الشخص:\n" + json.dumps(data, ensure_ascii=False, indent=2),
+        max_tokens=1200,
+    )
+    parsed = _extract_json(reply.text)
+    name = str(parsed.get("name") or data.get("name") or "").strip()
+    sections = []
+    for sec in parsed.get("sections") or []:
+        title = str(sec.get("title") or "").strip()
+        items = [str(i).strip() for i in (sec.get("items") or []) if str(i).strip()]
+        if title and items:
+            sections.append({"title": title, "items": items})
+    if not name or not sections:
+        raise LLMError("السيرة مش كاملة")
+    return {"name": name, "headline": str(parsed.get("headline") or "").strip(), "sections": sections}
+
+
+def fallback_cv(data: dict) -> dict:
+    """لو الموديل وقع: نبني السيرة من إجابات المستخدم زي ما هي."""
+    sections = []
+    pairs = (
+        ("الخبرة", "job"),
+        ("التعليم", "edu"),
+        ("المهارات", "skills"),
+        ("اللغات", "langs"),
+        ("مشروع", "project"),
+    )
+    for title, key in pairs:
+        value = (data.get(key) or "").strip()
+        if value and value not in ("مفيش", "لا", "-"):
+            sections.append({"title": title, "items": [value]})
+    return {
+        "name": (data.get("name") or "سيرة ذاتية").strip(),
+        "headline": "",
+        "sections": sections or [{"title": "بيانات", "items": ["لسه محتاج نكمل البيانات"]}],
+    }
+
+
+def cv_text(cv: dict) -> str:
+    lines = [cv.get("name", ""), cv.get("headline", ""), ""]
+    for sec in cv.get("sections") or []:
+        lines.append(sec["title"])
+        for item in sec["items"]:
+            lines.append(f"• {item}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def _pdf_wrap(text: str, font_name: str, size: float, max_width: float) -> list[str]:
+    """يرتب العربي مرة واحدة للفقرة كلها وبعدين يقسمها سطور — عشان الكلمات
+    اللاتينية (HTML مثلاً) متتقلبش لما السطر يتقسم."""
+    from reportlab.pdfbase import pdfmetrics
+
+    shaped = _shape(str(text))
+    words = shaped.split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        trial = f"{current} {word}".strip()
+        if pdfmetrics.stringWidth(trial, font_name, size) <= max_width or not current:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def build_cv_pdf(cv: dict, out_path: Path) -> None:
+    """سيرة ذاتية PDF بخط عربي حقيقي ومظبوط من اليمين للشمال."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    regular = _ensure_font("Plex-Regular.ttf")
+    heavy = _ensure_font("Plex-Bold.ttf")
+    if "CV-Reg" not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont("CV-Reg", str(regular)))
+    if "CV-Bold" not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont("CV-Bold", str(heavy)))
+
+    width, height = A4
+    left, right = 46.0, width - 46.0
+    max_width = right - left
+
+    pdf = canvas.Canvas(str(out_path), pagesize=A4)
+    pdf.setTitle(cv.get("name") or "CV")
+    y = height - 66.0
+
+    def new_page() -> None:
+        nonlocal y
+        pdf.showPage()
+        y = height - 66.0
+
+    pdf.setFillColorRGB(0.08, 0.12, 0.24)
+    pdf.setFont("CV-Bold", 22)
+    pdf.drawRightString(right, y, _shape(cv.get("name") or ""))
+    y -= 24
+
+    headline = (cv.get("headline") or "").strip()
+    if headline:
+        pdf.setFont("CV-Reg", 11.5)
+        pdf.setFillColorRGB(0.36, 0.42, 0.52)
+        for line in _pdf_wrap(headline, "CV-Reg", 11.5, max_width):
+            pdf.drawRightString(right, y, line)
+            y -= 15
+        y -= 4
+
+    pdf.setStrokeColorRGB(0.22, 0.74, 0.97)
+    pdf.setLineWidth(2.2)
+    pdf.line(left, y, right, y)
+    y -= 26
+
+    for section in cv.get("sections") or []:
+        if y < 100:
+            new_page()
+        pdf.setFillColorRGB(0.10, 0.16, 0.30)
+        pdf.setFont("CV-Bold", 13.5)
+        pdf.drawRightString(right, y, _shape(section.get("title") or ""))
+        y -= 9
+        pdf.setStrokeColorRGB(0.86, 0.89, 0.94)
+        pdf.setLineWidth(0.8)
+        pdf.line(left, y, right, y)
+        y -= 18
+
+        for item in section.get("items") or []:
+            for line in _pdf_wrap(item, "CV-Reg", 11, max_width - 16):
+                if y < 60:
+                    new_page()
+                pdf.setFont("CV-Reg", 11)
+                pdf.setFillColorRGB(0.14, 0.18, 0.26)
+                pdf.drawRightString(right - 16, y, line)
+                pdf.setFillColorRGB(0.22, 0.74, 0.97)
+                pdf.drawRightString(right, y, _shape("•"))
+                y -= 16
+            y -= 4
+        y -= 12
+
+    pdf.showPage()
+    pdf.save()
+
+
+async def cmd_cv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not await _gate(update, context):
+        return
+    cv_clear(user.id)
+    cv_save(user.id, 0, {})
+    await _send(
+        message,
+        "هنعمل سيرة ذاتية في ٦ أسئلة قصيرة، سؤال ورا سؤال.\n"
+        "في أي وقت عايز تقف اكتب «الغاء».\n\n" + CV_QUESTIONS[0][1],
+    )
+
+
+async def _cv_step(update: Update, context: ContextTypes.DEFAULT_TYPE, session: dict) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    text = (message.text or "").strip()
+    if text in ("الغاء", "إلغاء", "الغى", "ألغى", "cancel", "الغاء."):
+        cv_clear(user.id)
+        await _send(message, "تمام، وقفت. لو عايز تبدأ من الأول اكتب /cv")
+        return
+
+    step = session["step"]
+    if step >= len(CV_QUESTIONS):
+        cv_clear(user.id)
+        await _cv_finish(update, context, session["data"])
+        return
+
+    key, _ = CV_QUESTIONS[step]
+    data = dict(session["data"])
+    data[key] = text[:500]
+    bump(user.id, "msgs")
+    step += 1
+    if step < len(CV_QUESTIONS):
+        cv_save(user.id, step, data)
+        await _send(message, f"تمام ✅\n\n{CV_QUESTIONS[step][1]}")
+        return
+
+    cv_clear(user.id)
+    await _cv_finish(update, context, data)
+
+
+async def _cv_finish(update: Update, context: ContextTypes.DEFAULT_TYPE, data: dict) -> None:
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+
+    status = await message.reply_text("تمام، بجهز السيرة الذاتية... ⏳")
+    await _typing(context, message.chat_id)
+    try:
+        cv = await cv_content(settings, data)
+    except (LLMError, ValueError, KeyError) as exc:
+        log.warning("cv content failed: %s", exc)
+        cv = fallback_cv(data)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("cv content crashed: %s", exc)
+        cv = fallback_cv(data)
+
+    bump_global_calls(1)
+    workdir = Path(tempfile.mkdtemp(prefix="sanad-cv-"))
+    try:
+        pdf_path = workdir / "CV.pdf"
+        try:
+            build_cv_pdf(cv, pdf_path)
+            with open(pdf_path, "rb") as handle:
+                await message.reply_document(
+                    document=handle, filename="CV.pdf",
+                    caption="دي سيرتك الذاتية ✅\nلو عايز تعدل حاجة اكتب /cv وابدأ من الأول.",
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cv pdf failed: %s", exc)
+            txt_path = workdir / "CV.txt"
+            txt_path.write_text(cv_text(cv), encoding="utf-8")
+            with open(txt_path, "rb") as handle:
+                await message.reply_document(
+                    document=handle, filename="CV.txt",
+                    caption="مقدرتش أطلع PDF دلوقتي — دي السيرة كنص منسق ✅",
+                )
+        await status.delete()
+    except TelegramError as exc:
+        log.warning("cv send failed: %s", exc)
+        try:
+            await status.edit_text("مش قادر أبعت الملف دلوقتي. جرب تاني 🙏")
+        except TelegramError:
+            pass
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
 
 async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
@@ -2261,15 +3556,28 @@ async def _selftest(settings: Settings) -> None:
             log.error("SELFTEST-5 فشل: %r", exc)
 
     log.info("SELFTEST-3-رفض-تنزيل: %s", DOWNLOAD_REFUSAL)
+    if "main_keyboard" in globals():
+        try:
+            kb = main_keyboard()
+            log.info("SELFTEST-6-كيبورد: %s أزرار", sum(len(r) for r in kb.keyboard))
+        except Exception as exc:  # noqa: BLE001
+            log.error("SELFTEST-6 فشل: %r", exc)
+
     log.info("SELFTEST خلص")
 
 
 async def post_init(app: Application) -> None:
 
     commands = [
-        BotCommand("start", "ابدأ من هنا"),
+        BotCommand("start", "ابدأ من هنا — كل المميزات"),
         BotCommand("help", "كل الأوامر والحدود"),
+        BotCommand("remind", "فكرني بحاجة"),
+        BotCommand("protect", "حماية الجروب (للأدمن)"),
+        BotCommand("post", "انشر في قناة (للأدمن)"),
         BotCommand("search", "بحث في النت"),
+        BotCommand("reminders", "تذكيراتي"),
+        BotCommand("notes", "ملاحظاتي"),
+        BotCommand("cv", "سيرة ذاتية في ٦ أسئلة"),
         BotCommand("video", "فيديو شرح قصير"),
         BotCommand("privacy", "رسايلك بتروح فين"),
         BotCommand("reset", "امسح ذاكرة المحادثة"),
@@ -2279,6 +3587,11 @@ async def post_init(app: Application) -> None:
         await app.bot.set_my_commands(commands)
     except TelegramError as exc:
         log.warning("set_my_commands failed: %s", exc)
+
+    try:
+        app.create_task(reminder_loop(app))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("reminder loop not started: %s", exc)
 
     settings = app.bot_data.get("settings")
     if settings is not None and getattr(settings, "selftest", False):
@@ -2301,7 +3614,23 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("unban", cmd_unban))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("video", cmd_video))
+    app.add_handler(CommandHandler("remind", cmd_remind))
+    app.add_handler(CommandHandler("reminders", cmd_reminders))
+    app.add_handler(CommandHandler("unremind", cmd_unremind))
+    app.add_handler(CommandHandler("note", cmd_note))
+    app.add_handler(CommandHandler("notes", cmd_notes))
+    app.add_handler(CommandHandler("delnote", cmd_delnote))
+    app.add_handler(CommandHandler("cv", cmd_cv))
+    app.add_handler(CommandHandler("protect", cmd_protect))
+    app.add_handler(CommandHandler("unprotect", cmd_unprotect))
+    app.add_handler(CommandHandler("block", cmd_block))
+    app.add_handler(CommandHandler("unblock", cmd_unblock))
+    app.add_handler(CommandHandler("blocked", cmd_blocked))
+    app.add_handler(CommandHandler("forgive", cmd_forgive))
+    app.add_handler(CommandHandler("post", cmd_post))
 
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_button), group=-1)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, on_group_message), group=-1)
     app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, on_file))
     app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE, on_video))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
