@@ -1,0 +1,587 @@
+"""كل أوامر ورسايل البوت."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+from telegram import Update
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import llm, media, persona, search, store, video
+from config import Settings
+
+log = logging.getLogger("sanad.handlers")
+
+_last_seen: dict[int, float] = {}
+_user_locks: dict[int, asyncio.Lock] = {}
+_video_lock = asyncio.Lock()
+
+LIVE_HINTS = (
+    "اخبار", "أخبار", "اسعار", "أسعار", "سعر", "بكام", "بكام", "كام",
+    "امتى", "إمتى", "امتي", "مباراه", "مباراة", "نتيجه", "نتيجة",
+    "الطقس", "الجو", "دلوقتي", "النهارده", "النهاردة", "حاليا", "حالياً",
+    "احدث", "أحدث", "اخر", "آخر", "2026", "2027",
+)
+
+WELCOME = """أهلاً بيك 👋
+أنا *سند* — صاحبك اللي بيرد على أي حاجة.
+
+ابعتلي:
+• أي سؤال أو كلام عادي وأنا أرد عليك
+• ملف PDF أو صورة أو Word/Excel/PowerPoint وأنا ألخّصهولك
+• لينك وأنا أقراه وأقولك فيه إيه
+• /search وبعدها كلمة وأنا أدور في النت
+• /video (لو متفعل) وأنا أعملك فيديو شرح
+
+عندك *{daily}* رسالة في اليوم. /help فيه كل حاجة."""
+
+HELP = """*الأوامر:*
+/start — البداية
+/help — المساعدة
+/reset — يمسح ذاكرة المحادثة بتاعتك
+/id — رقمك على تيليجرام
+/search كلمة — بحث في النت
+/video — فيديو شرح قصير (لو متفعل)
+
+*تقدر تبعتلي:*
+• كلام عادي وسؤال — أرد عليك بالعامية
+• PDF / صورة / Word / PowerPoint / Excel — ألخصه
+• لينك — أقراه وألخصه
+• أي سؤال محتاج معلومة حديثة — اكتبه عادي وأنا أدور عليه لو حسيت إنه محتاج
+
+*الحدود:*
+• {daily} رسالة في اليوم
+• {files} ملفات في اليوم
+• {search} بحث في اليوم
+• الملفات لحد {size} ميجا
+
+أي حاجة تانية اكتبلي وأنا أشوف."""
+
+
+# ------------------------------------------------------------------ أدوات صغيرة
+
+def _settings(context: ContextTypes.DEFAULT_TYPE) -> Settings:
+    return context.application.bot_data["settings"]
+
+
+async def _typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    try:
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    except TelegramError:
+        pass
+
+
+async def _send(message, text: str, **kwargs) -> None:
+    """يبعت النص، ولو الماركداون باظ يبعته خام."""
+    try:
+        await message.reply_text(text, parse_mode=ParseMode.MARKDOWN, **kwargs)
+    except BadRequest:
+        await message.reply_text(text, **kwargs)
+
+
+def _is_admin(settings: Settings, user_id: int) -> bool:
+    return user_id in settings.admin_ids
+
+
+async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """يتأكد إن المستخدم مسموحله ولسه في حصته. بيرجع True لو يكمل."""
+    settings = _settings(context)
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or message is None:
+        return False
+
+    existing = store.user_exists(user.id)
+    if not existing:
+        if not settings.open_signup:
+            await _send(message, "البوت دلوقتي بالدعوة بس. كلّم صاحب البوت يديك إذن 🙏")
+            return False
+        if settings.max_users > 0 and store.count_users() >= settings.max_users:
+            await _send(message, "البوت واقف على العدد الأقصى دلوقتي. جرب تاني بعدين 🙏")
+            return False
+
+    if not (settings.gemini_api_key or settings.groq_api_key or settings.openrouter_api_key):
+        await _send(message, "البوت لسه بيتظبط، جرب بعد شوية 🙏")
+        return False
+
+    record = store.touch_user(user.id, user.username, user.first_name)
+    if record.get("banned"):
+        await _send(message, "مش مسموحلك تستخدم البوت.")
+        return False
+
+    if store.global_calls_today() >= settings.global_daily_calls:
+        await _send(message, "البوت زحم شوية النهاردة 😅 جرب تاني بعد شوية أو بكرة.")
+        return False
+
+    usage = store.usage(user.id)
+    if usage["msgs"] >= settings.daily_msg_limit:
+        await _send(
+            message,
+            f"خلصت حصتك النهاردة ({settings.daily_msg_limit} رسالة) 😅\n"
+            "الحصة بتتجدد بعد نص الليل بتوقيت القاهرة.",
+        )
+        return False
+
+    now = time.monotonic()
+    last = _last_seen.get(user.id, 0.0)
+    if now - last < settings.cooldown_seconds:
+        return False
+    _last_seen[user.id] = now
+    return True
+
+
+def _user_lock(user_id: int) -> asyncio.Lock:
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_locks[user_id] = lock
+    return lock
+
+
+def _needs_search(text: str) -> bool:
+    stripped = text.strip()
+    if "?" not in stripped and "؟" not in stripped:
+        return False
+    low = stripped.lower()
+    return any(hint in low for hint in LIVE_HINTS)
+
+
+async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: str,
+                  prompt: str, attachments: list[llm.Attachment] | None = None,
+                  max_tokens: int = 700, remember: str | None = None,
+                  suffix: str = "") -> str | None:
+    """القلب المشترك: يبعت للموديل، يحفظ في الذاكرة، ويرد على المستخدم."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+
+    await _typing(context, message.chat_id)
+    history = store.history(user.id, settings.memory_turns * 2)
+
+    try:
+        reply = await llm.chat(settings, system, history, prompt,
+                               attachments=attachments, max_tokens=max_tokens)
+    except llm.LLMError as exc:
+        log.warning("llm failed for %s: %s", user.id, exc)
+        await _send(message, "معلش، مش قادر أرد دلوقتي (الموديل مشغول). جرب تاني بعد دقيقة 🙏")
+        return None
+
+    text = reply.text + (f"\n\n{suffix}" if suffix else "")
+    await _send(message, text)
+
+    store.add_message(user.id, "user", remember or prompt)
+    store.add_message(user.id, "model", reply.text)
+    store.bump(user.id, "msgs")
+    store.bump_global_calls(1)
+    return reply.text
+
+
+# ------------------------------------------------------------------ الأوامر
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    user = update.effective_user
+    store.touch_user(user.id, user.username, user.first_name)
+    await _send(update.effective_message, WELCOME.format(daily=settings.daily_msg_limit))
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    await _send(
+        update.effective_message,
+        HELP.format(daily=settings.daily_msg_limit, files=settings.daily_file_limit,
+                    search=settings.daily_search_limit, size=settings.max_file_mb),
+    )
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await _send(update.effective_message, f"رقمك على تيليجرام: `{user.id}`")
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store.clear_history(update.effective_user.id)
+    await _send(update.effective_message, "مسحت ذاكرة المحادثة. نبدأ من الأول ✨")
+
+
+async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    query = " ".join(context.args or []).strip()
+    if not query:
+        await _send(update.effective_message, "اكتب بعد الأمر الكلمة اللي عايز تدور عليها، مثال:\n`/search اسعار الدولار النهاردة`")
+        return
+    if not await _gate(update, context):
+        return
+    user = update.effective_user
+    usage = store.usage(user.id)
+    if usage["searches"] >= settings.daily_search_limit:
+        await _send(update.effective_message, "خلصت حصتك من البحث النهاردة 🔍")
+        return
+
+    await _typing(context, update.effective_message.chat_id)
+    try:
+        results = await search.web_search(settings, query)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("search failed: %s", exc)
+        await _send(update.effective_message, "البحث مش شغال دلوقتي. جرب تاني بعد شوية 🙏")
+        return
+
+    store.bump(user.id, "searches")
+    prompt = (
+        f"سؤال المستخدم: {query}\n\n"
+        f"نتايج البحث:\n{search.format_for_model(results)}\n\n"
+        "جاوب من النتايج دي بالعامية المصرية في حدود ٦ سطور."
+    )
+    await _answer(
+        update, context, persona.search_system(), prompt,
+        max_tokens=700, remember=f"(بحث) {query}",
+        suffix=f"المصادر: {search.sources_line(results)}",
+    )
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    user = update.effective_user
+    if not _is_admin(settings, user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب البوت بس.")
+        return
+    data = store.stats()
+    text = (
+        "*حالة البوت:*\n"
+        f"• المستخدمين: {data['users']} (مقفول: {data['banned']})\n"
+        f"• نشطين النهاردة: {data['active_today']}\n"
+        f"• رسايل النهاردة: {data['msgs_today']}\n"
+        f"• ملفات النهاردة: {data['files_today']}\n"
+        f"• مكالمات الموديل النهاردة: {data['calls_today']} / {settings.global_daily_calls}\n"
+        f"• رسايل متخزنة: {data['stored_rows']}"
+    )
+    await _send(update.effective_message, text)
+
+
+async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    if not _is_admin(settings, update.effective_user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب البوت بس.")
+        return
+    await _send(update.effective_message, f"*الإعدادات الحالية:*\n{settings.public_summary()}")
+
+
+async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    if not _is_admin(settings, update.effective_user.id):
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await _send(update.effective_message, "اكتب رقم المستخدم: `/ban 123456789`")
+        return
+    target = int(context.args[0])
+    store.set_banned(target, True)
+    await _send(update.effective_message, f"قفلت المستخدم {target}.")
+
+
+async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    if not _is_admin(settings, update.effective_user.id):
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await _send(update.effective_message, "اكتب رقم المستخدم: `/unban 123456789`")
+        return
+    target = int(context.args[0])
+    store.set_banned(target, False)
+    await _send(update.effective_message, f"فتحت المستخدم {target}.")
+
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    if not _is_admin(settings, update.effective_user.id):
+        return
+    text = " ".join(context.args or []).strip()
+    if not text:
+        await _send(update.effective_message, "اكتب الرسالة بعد الأمر: `/broadcast ...`")
+        return
+    ids = store.all_user_ids()
+    sent = failed = 0
+    for uid in ids:
+        try:
+            await context.bot.send_message(chat_id=uid, text=text)
+            sent += 1
+        except TelegramError:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await _send(update.effective_message, f"اتبعتت لـ {sent}، فشلت مع {failed}.")
+
+
+# ------------------------------------------------------------------- الرسايل
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    message = update.effective_message
+    text = (message.text or "").strip()
+    if not text:
+        return
+    if len(text) > settings.max_input_chars:
+        await _send(message, f"الرسالة طويلة أوي. قسّمها وأبعتلي الجزء اللي محتاجه (لحد {settings.max_input_chars} حرف).")
+        return
+    if not await _gate(update, context):
+        return
+
+    user = update.effective_user
+    async with _user_lock(user.id):
+        link = media.only_url(text)
+        if link:
+            await _handle_link(update, context, link)
+            return
+        if _needs_search(text):
+            await _handle_search_chat(update, context, text)
+            return
+        await _answer(
+            update, context,
+            persona.chat_system(user_name=user.first_name),
+            text,
+        )
+
+
+async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                              text: str) -> None:
+    settings = _settings(context)
+    user = update.effective_user
+    usage = store.usage(user.id)
+    if not settings.enable_search or usage["searches"] >= settings.daily_search_limit:
+        await _answer(update, context, persona.chat_system(user_name=user.first_name), text)
+        return
+
+    await _typing(context, update.effective_message.chat_id)
+    try:
+        results = await search.web_search(settings, text)
+    except Exception as exc:  # noqa: BLE001
+        log.info("search skipped: %s", exc)
+        await _answer(update, context, persona.chat_system(user_name=user.first_name), text)
+        return
+
+    store.bump(user.id, "searches")
+    prompt = (
+        f"سؤال المستخدم: {text}\n\n"
+        f"نتايج بحث حديثة من النت:\n{search.format_for_model(results)}\n\n"
+        "جاوب من النتايج دي بالعامية المصرية، وقول لو النتايج مش كفاية."
+    )
+    await _answer(update, context, persona.search_system(), prompt, max_tokens=700,
+                  suffix=f"المصادر: {search.sources_line(results)}")
+
+
+async def _handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    usage = store.usage(user.id)
+    if usage["files"] >= settings.daily_file_limit:
+        await _send(message, "خلصت حصتك من الملفات واللينكات النهاردة 📄")
+        return
+
+    await _typing(context, message.chat_id)
+    try:
+        page = await media.fetch_page(url)
+    except media.MediaError as exc:
+        await _send(message, f"معلش، مش قادر أفتح اللينك ده 🙏\n({exc})")
+        return
+
+    store.bump(user.id, "files")
+
+    if page.pdf:
+        if len(page.pdf) > settings.max_file_mb * 1024 * 1024:
+            await _send(message, f"الملف اللي في اللينك كبير أوي (أكتر من {settings.max_file_mb} ميجا).")
+            return
+        await _answer(
+            update, context, persona.summary_system(),
+            f"ده ملف PDF من لينك. لخّصهولي: {url}",
+            attachments=[llm.Attachment("application/pdf", page.pdf)],
+            max_tokens=1400, remember=f"(لينك) {url}",
+        )
+        return
+
+    await _answer(
+        update, context, persona.summary_system(),
+        f"اللينك: {url}\nالعنوان: {page.title}\n\nالمحتوى:\n{page.text}",
+        max_tokens=1400, remember=f"(لينك) {url}",
+    )
+
+
+async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+
+    if not await _gate(update, context):
+        return
+
+    async with _user_lock(user.id):
+        usage = store.usage(user.id)
+        if usage["files"] >= settings.daily_file_limit:
+            await _send(message, "خلصت حصتك من الملفات النهاردة 📄")
+            return
+
+        document = message.document
+        if document is not None:
+            size = document.file_size or 0
+            if size > settings.max_file_mb * 1024 * 1024:
+                await _send(message, f"الملف كبير أوي (أكتر من {settings.max_file_mb} ميجا). قلل حجمه وجرب تاني.")
+                return
+            mime = document.mime_type or media.guess_mime(document.file_name)
+            if not media.is_supported_document(mime, document.file_name):
+                await _send(message, "النوع ده مش مدعوم. ابعتلي PDF أو صورة أو Word/PowerPoint/Excel أو ملف نصي.")
+                return
+            file_id = document.file_id
+            name = document.file_name or "الملف"
+        else:
+            photos = message.photo or []
+            if not photos:
+                return
+            size = photos[-1].file_size or 0
+            if size > settings.max_file_mb * 1024 * 1024:
+                await _send(message, "الصورة كبيرة أوي.")
+                return
+            file_id = photos[-1].file_id
+            mime = "image/jpeg"
+            name = "صورة"
+
+        await _typing(context, message.chat_id)
+        try:
+            tg_file = await context.bot.get_file(file_id)
+            data = bytes(await tg_file.download_as_bytearray())
+        except TelegramError as exc:
+            log.warning("download failed: %s", exc)
+            await _send(message, "مش قادر أنزّل الملف. جرب تبعته تاني 🙏")
+            return
+
+        store.bump(user.id, "files")
+        kind = "صورة" if mime.startswith("image/") else "ملف"
+        prompt = (
+            f"المستخدم باعتلك {kind} اسمه: {name}\n"
+            "لخّصهولي بالعامية المصرية. لو صورة فيها كلام، اكتب أهم اللي فيها الأول."
+        )
+        await _answer(
+            update, context, persona.summary_system(), prompt,
+            attachments=[llm.Attachment(mime, data)],
+            max_tokens=1500, remember=f"(ملف) {name}",
+        )
+
+
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _send(update.effective_message, "الرسايل الصوتية مش مدعومة دلوقتي. اكتبلي أو ابعت ملف 🙏")
+
+
+# -------------------------------------------------------------------- الفيديو
+
+async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    if not settings.enable_video:
+        await _send(message, "الفيديو مش متفعل في البوت ده دلوقتي.")
+        return
+    if not await _gate(update, context):
+        return
+
+    source = " ".join(context.args or []).strip()
+    if not source and message.reply_to_message is not None:
+        source = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+    if not source:
+        await _send(message, "ابعتلي الموضوع بعد الأمر، مثال:\n`/video ازاي توفر فلوس كل شهر`")
+        return
+
+    usage = store.usage(user.id)
+    if usage["videos"] >= settings.daily_video_limit:
+        await _send(message, f"خلصت حصتك من الفيديوهات النهاردة ({settings.daily_video_limit}).")
+        return
+
+    async with _video_lock:
+        status = await message.reply_text("بجهز السكريبت... ✍️")
+        try:
+            script = await llm.video_script(settings, source)
+        except llm.LLMError as exc:
+            log.warning("video script failed: %s", exc)
+            await status.edit_text("معلش، مش قادر أجهز السكريبت دلوقتي. جرب تاني 🙏")
+            return
+
+        workdir = Path(tempfile.mkdtemp(prefix="sanad-video-"))
+        try:
+            total = len(script["slides"])
+            await status.edit_text(f"برسم {total} شريحة وأسجل الصوت... 🎬")
+            result = await video.build_video(script, workdir)
+            store.bump(user.id, "videos")
+            store.bump_global_calls(1)
+            await status.edit_text("خلص، ببعتهولك 📤")
+            caption = f"🎬 {script.get('title', 'فيديو شرح')}"
+            if not result.voiced:
+                caption += "\n(من غير صوت — خدمة التعليق مش متاحة دلوقتي)"
+            with open(result.path, "rb") as handle:
+                await message.reply_video(
+                    video=handle,
+                    caption=caption,
+                    supports_streaming=True,
+                )
+            await status.delete()
+        except video.VideoError as exc:
+            log.warning("video build failed: %s", exc)
+            await status.edit_text("معلش، الفيديو مش طلع. جرب موضوع أقصر 🙏")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+# -------------------------------------------------------------------- التسجيل
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.exception("unhandled error", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text("حصلت مشكلة عندي، جرب تاني بعد شوية 🙏")
+        except TelegramError:
+            pass
+
+
+async def post_init(app: Application) -> None:
+    from telegram import BotCommand
+
+    commands = [
+        BotCommand("start", "ابدأ من هنا"),
+        BotCommand("help", "كل الأوامر والحدود"),
+        BotCommand("search", "بحث في النت"),
+        BotCommand("video", "فيديو شرح قصير"),
+        BotCommand("reset", "امسح ذاكرة المحادثة"),
+        BotCommand("id", "رقمك على تيليجرام"),
+    ]
+    try:
+        await app.bot.set_my_commands(commands)
+    except TelegramError as exc:
+        log.warning("set_my_commands failed: %s", exc)
+
+
+def register(app: Application) -> None:
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("reset", cmd_reset))
+    app.add_handler(CommandHandler("search", cmd_search))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("ban", cmd_ban))
+    app.add_handler(CommandHandler("unban", cmd_unban))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
+    app.add_handler(CommandHandler("video", cmd_video))
+
+    app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, on_file))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    app.add_error_handler(on_error)
