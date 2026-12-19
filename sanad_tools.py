@@ -297,3 +297,57 @@ def handle(text: str) -> str | None:
         if out:
             return out if isinstance(out, str) else None
     return None
+
+
+# ------------------------------------------------------------------ طقس وعملة (تفسير فقط، الشبكة في bot.py)
+
+WEATHER_WORDS = ("الطقس", "طقس", "الجو", "درجة الحرارة", "حرارة")
+
+
+def weather_city(text: str) -> str | None:
+    """بيرجّع اسم المدينة لو الرسالة سؤال طقس، وإلا None."""
+    raw = _norm(text)
+    low = raw.lower()
+    if not any(w in low for w in WEATHER_WORDS):
+        return None
+    # «الطقس في دبي» / «طقس القاهرة» / «الجو النهارده في اسكندرية»
+    m = re.search(r"(?:في|ب|بمدينة)\s+([\u0621-\u064A\s]{2,25})", raw)
+    if m:
+        city = m.group(1).strip()
+    else:
+        m2 = re.search(r"(?:الطقس|طقس|الجو)\s+([\u0621-\u064A\s]{2,25})", raw)
+        city = m2.group(1).strip() if m2 else ""
+    for noise in ("النهارده", "النهاردة", "دلوقتي", "بكرة", "اليوم", "عايز اعرف", "قولي",
+                  "عامل ايه", "عامل إيه", "ايه", "إيه", "كام", "الدرجة", "درجه", "حرارة",
+                  "درجة الحرارة", "عايز", "اعرف", "بقى", "بقي", "؟", "?"):
+        city = city.replace(noise, " ")
+    city = " ".join(city.split())
+    if not city or len(city) < 2:
+        return ""      # سؤال طقس بدون مدينة — البوت يسأل عن المدينة
+    return city
+
+
+CURRENCY_CODES = {
+    "دولار": "USD", "جنيه": "EGP", "يورو": "EUR", "ريال": "SAR", "درهم": "AED",
+    "دينار": "KWD", "ليرة": "TRY", "جنية": "EGP", "دولار امريكي": "USD",
+    "استرليني": "GBP", "فرنك": "CHF", "ين": "JPY", "روبل": "RUB", "ريال سعودي": "SAR",
+}
+
+
+def currency_query(text: str) -> tuple[float, str, str] | None:
+    """«100 دولار بكام جنيه» -> (100, 'USD', 'EGP'). بيرجّع None لو مش تحويل عملة."""
+    raw = _norm(text).lower()
+    if not any(w in raw for w in ("بكام", "بـ", "الى", "إلى", "تحويل", "سعر")):
+        return None
+    found = []
+    for word in sorted(CURRENCY_CODES, key=len, reverse=True):
+        if word in raw:
+            found.append((word, CURRENCY_CODES[word]))
+    if len(found) < 2:
+        return None
+    amount_m = re.search(r"([\d.]+)", raw)
+    amount = float(amount_m.group(1)) if amount_m else 1.0
+    # ترتيب الظهور في الرسالة هو اتجاه التحويل
+    first = min(found, key=lambda x: raw.index(x[0]))
+    second = max(found, key=lambda x: raw.index(x[0]))
+    return amount, first[1], second[1]
