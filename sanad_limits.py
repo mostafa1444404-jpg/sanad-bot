@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 log = logging.getLogger("sanad.limits")
 
-DEFAULT_DAILY = int(os.getenv("SANAD_DAILY_LIMIT", "60"))
+DEFAULT_DAILY = int(os.getenv("SANAD_DAILY_LIMIT", "200"))
 MEMORY: dict[tuple[int, str], int] = {}
 PG_READY: bool | None = None
 PG_FAIL_UNTIL = 0.0
