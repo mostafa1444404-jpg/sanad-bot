@@ -5030,6 +5030,15 @@ class DurableMemory:
                     (int(user_id), (mime or "image/jpeg")[:40], data))
             conn.commit()
 
+    def photo_info(self, user_id: int) -> tuple[str, int, str] | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT mime, octet_length(data), updated_at::text FROM sanad_last_photo"
+                    " WHERE user_id=%s", (int(user_id),))
+                row = cur.fetchone()
+        return (row[0], int(row[1] or 0), row[2] or "") if row else None
+
     def last_photo(self, user_id: int) -> tuple[str, bytes] | None:
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -5172,6 +5181,17 @@ def last_photo(user_id: int) -> tuple[str, bytes] | None:
         return store.last_photo(user_id)
     except Exception as exc:  # noqa: BLE001
         log.warning("last_photo failed: %s", type(exc).__name__)
+        return None
+
+
+def last_photo_info(user_id: int) -> tuple[str, int, str] | None:
+    store = _mem()
+    if store is None:
+        return None
+    try:
+        return store.photo_info(user_id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("photo_info failed: %s", type(exc).__name__)
         return None
 
 
@@ -6014,15 +6034,16 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         # استوديو الصور: تعديل محلي قبل أي مسار موديل
         edit_caption = (message.caption or "").strip()
+        if mime.startswith("image/"):
+            # آخر صورة بتتحفظ قبل أي مسار تاني، عشان «عدّل الصورة» بعدين برسالة نصية تلاقيها
+            await asyncio.to_thread(remember_photo, user.id, mime, data)
+            log.info("SANAD_LASTPHOTO saved user_id=%s mime=%s bytes=%d", user.id, mime, len(data))
         if (image_studio is not None and image_studio.available()
                 and mime.startswith("image/") and edit_caption
                 and image_studio.wants_edit(edit_caption) and _feature_on("files")):
             if await _image_studio(update, context, data, edit_caption):
                 bump(user.id, "files")
                 return
-        if mime.startswith("image/"):
-            # آخر صورة بتتحفظ، عشان «عدّل الصورة» بعدين برسالة نصية تلاقيها
-            await asyncio.to_thread(remember_photo, user.id, mime, data)
         if not settings.gemini_api_key:
             await _send(message, "خدمة شرح الصور والملفات مش جاهزة دلوقتي. لو ينفع، اكتبلي السؤال في رسالة.")
             return
@@ -8578,6 +8599,31 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 client or "default", "custom" if ua else "default", extra or "-",
                 body.decode("utf-8", "ignore")[:220])
             self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.rstrip("/") == "/lastphoto":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                uid = int((params.get("uid") or ["0"])[0])
+            except ValueError:
+                uid = 0
+            info = last_photo_info(uid) if uid else None
+            if info is None:
+                body = f"uid={uid} row=no".encode("utf-8")
+            else:
+                body = f"uid={uid} row=yes mime={info[0]} bytes={info[1]} at={info[2]}".encode("utf-8")
+            logging.getLogger("sanad.probe").info("SANAD_LASTPHOTOTEST %s", body.decode("utf-8"))
+            self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
