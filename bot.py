@@ -437,6 +437,51 @@ def wants_study(text: str) -> bool:
     return any(h.casefold() in low for h in STUDY_HINTS)
 
 
+TRANSLATE_HINTS = ("ترجم", "ترجمة", "translate", "بالانجليزي بليز")
+
+_LANG_NAMES = (
+    ("انجليزي", "الإنجليزية"), ("إنجليزي", "الإنجليزية"), ("english", "الإنجليزية"),
+    ("عربي", "العربية المصرية"), ("عربى", "العربية المصرية"), ("arabic", "العربية المصرية"),
+    ("فرنساوي", "الفرنسية"), ("فرنسي", "الفرنسية"), ("french", "الفرنسية"),
+    ("ألماني", "الألمانية"), ("الماني", "الألمانية"), ("german", "الألمانية"),
+    ("تركي", "التركية"), ("turkish", "التركية"),
+    ("اسباني", "الإسبانية"), ("إسباني", "الإسبانية"), ("spanish", "الإسبانية"),
+    ("ايطالي", "الإيطالية"), ("إيطالي", "الإيطالية"), ("italian", "الإيطالية"),
+)
+
+TRANSLATE_SYSTEM = """انت مترجم. ترجم النص اللي هيوصلك للغة الهدف المطلوبة وبس.
+قواعد صارمة: ما تضيفش ولا تشرح ولا تعلّق ولا تكتب مقدمة. حافظ على المعنى والنبرة والهزار.
+سيب الأسماء والأرقام والروابط والإيموجي زي ما هي. لو كلمة مش مفهومة سيبها زي ما هي.
+اكتب الترجمة بس."""
+
+
+def wants_translate(text: str) -> bool:
+    low = (text or "").casefold()
+    return any(h.casefold() in low for h in TRANSLATE_HINTS)
+
+
+def translate_target(text: str) -> str | None:
+    low = (text or "").casefold()
+    for key, name in _LANG_NAMES:
+        if key.casefold() in low:
+            return name
+    return None
+
+
+def translate_default_target(source: str) -> str:
+    """عربي ← إنجليزي، وأي لغة تانية ← مصري."""
+    return "الإنجليزية" if re.search(r"[\u0600-\u06ff]", source or "") else "العربية المصرية"
+
+
+def translate_payload(text: str) -> str:
+    """يشيل كلمة الأمر واسم اللغة ويسيب النص اللي هيتترجم."""
+    out = text or ""
+    for word in TRANSLATE_HINTS + tuple(k for k, _ in _LANG_NAMES):
+        out = re.sub(re.escape(word), " ", out, flags=re.IGNORECASE)
+    out = re.sub(r"(^|\s)(ده|دي|دا|لى|لي|إلى|الى|لـ|على|to|into)(\s|$)", " ", out)
+    return " ".join(out.split()).strip(" :،,.-")
+
+
 def explain_system() -> str:
     return EXPLAIN_SYSTEM
 
@@ -5310,6 +5355,25 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _answer(update, context, STUDY_SYSTEM,
                       "اعمل كروت مراجعة من النص ده:\n" + text, max_tokens=1200,
                       remember="(كروت مراجعة)")
+        bump(user.id, "msgs")
+        return
+
+    # ترجمة: «ترجم ده للإنجليزي» أو Reply على رسالة واكتب «ترجم»
+    if wants_translate(text) and _feature_on("tools"):
+        reply = message.reply_to_message
+        source = ""
+        if reply is not None:
+            source = (reply.text or reply.caption or "").strip()
+        if not source:
+            source = translate_payload(text)
+        if len(source) < 2:
+            await _send(message, "ابعتلي النص اللي عايز ترجمته، أو اعمل Reply على الرسالة واكتب «ترجم».")
+            bump(user.id, "msgs")
+            return
+        target = translate_target(text) or translate_default_target(source)
+        await _answer(update, context, TRANSLATE_SYSTEM,
+                      f"اللغة الهدف: {target}\nالنص:\n{source[:2000]}",
+                      max_tokens=900, remember="(ترجمة)")
         bump(user.id, "msgs")
         return
 
