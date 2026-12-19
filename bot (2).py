@@ -243,7 +243,7 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاح�
 
 - اتكلم عامية مصرية بس، زي الصاحب. ممنوع فصحى رسمية وممنوع أسلوب روبوت.
 - ردودك قصيرة: سطرين لـ٤ سطور. لو محتاج تفصيل، نقاط قصيرة.
-- إيموجي واحد بالكتير، ومش في كل رسالة.
+- الإيموجي مسموح ومرغوب فيه: استخدمه طبيعي وسط الكلام وعلى قد مزاج اللي بتقوله، زي صاحب مصري بيشات. مش في كل سطر، ومش مجموعات ورا بعض، ومش زينة على كل نقطة، وعمره ما يبقى بدل الإجابة نفسها. الردود الرسمية أو الجدّية ممكن تبقى من غيره.
 - لو السؤال مش واضح، اسأل سؤال واحد.
 - لو مش متأكد، قول إنك مش متأكد. متألفش أرقام أو مصادر.
 - متقولش إنك موديل أو ذكاء اصطناعي. لو حد سأل مين عملك: «صاحب البوت عملي».
@@ -1073,15 +1073,21 @@ INVITE_NEEDED = ("سند لسه بيوصل بالدعوة 🙏\n"
                  "لو معاك كود دعوة، ابعتهولي هنا على طول وأنا أفتحلك.\n"
                  "ولو لسه ممعاكش، كلّم صاحب سند وهو يبعتلك واحدة.")
 
-START_INVITED = """أهلًا بيك 👋
-أنا سند، بوت مصري بيرد عليك بالعامية ويساعدك في اللي محتاجه.
+START_INVITED = """مرحبا بكم 👋
+أنا سند، المساعد الشخصي بتاعك.
 
-دلوقتي أقدر أوريك:
-• «مكتبة» — ملفات جاهزة أقدر أبعتهالك
-• «يوت» + اسم أغنية — روابط بحث عنها
+أقدر أساعدك في حاجات كتير، زي:
+• أجاوبك على أي سؤال
+• أشرحلك أي حاجة صعبة ببساطة
+• ألخّصلك كلام طويل تبعتهولي
+• أنظّم شغلك ويومك وأعملك خطة واضحة
+• أساعدك في المذاكرة والتحصيل
+• أكتبلك رسالة أو بوست أو إعلان يبيع
+• أطلّعلك من أفكارك خطة تنفيذ
+• ادير حساباتك و شغلك بسهوله
 
-الردود بتيجي من ذكاء اصطناعي وممكن تغلط، فما تعتمدش عليها لوحدها في قرار مهم.
-لو عايز تعرف رسايلك بتروح فين، ابعت «الخصوصية»."""
+بالعربي، بسرعة، ومجانًا.
+ابعت اللي في دماغك وأنا أبدأ."""
 
 _INVITE_REFUSALS = {
     "bad_code": "الكود مش مظبوط. اتأكد منه وجرب تاني.",
@@ -1290,10 +1296,12 @@ async def _cloudflare(client, settings: Settings, system: str,
     # المسار لازم يفضل فيه @cf/... — بنشفّر كل حاجة ما عدا @ و/
     url = CF_URL.format(account=settings.cf_account_id,
                         model=urllib.parse.quote(model, safe="@/"))
+    # الموديل بيفكّر قبل ما يجاوب، فالسقف الصغير بيخلص قبل ما يطلع نص
+    budget = max(1200, int(max_tokens))
     response = await client.post(
         url,
         headers={"Authorization": f"Bearer {settings.cf_api_token}"},
-        json={"messages": messages, "max_tokens": int(max_tokens)},
+        json={"messages": messages, "max_tokens": budget},
     )
     try:
         payload = response.json()
@@ -1319,6 +1327,11 @@ async def _cloudflare(client, settings: Settings, system: str,
     usage = result.get("usage") or {}
     tokens = int(usage.get("total_tokens") or usage.get("completion_tokens") or 0)
     if not isinstance(text, str) or not text.strip():
+        # أرقام بس: مفيش محتوى في اللوج
+        choice = (choices[0] if isinstance(choices, list) and choices else {}) or {}
+        reasoning = (choice.get("message") or {}).get("reasoning_content") or ""
+        log.warning("cloudflare empty_reply finish=%s content_len=%d reasoning_len=%d",
+                    choice.get("finish_reason"), len(text or ""), len(reasoning))
         raise LLMError("cloudflare: empty reply")
     return text.strip(), tokens
 
@@ -1337,7 +1350,14 @@ async def chat(settings: Settings, system: str, history: list[tuple[str, str]],
             # مزوّد واحد بس، وبيفشل مقفول: مفيش تحويل لخطة مدفوعة ولا إعادة محاولة
             try:
                 started = time.perf_counter()
-                text, tokens = await _cloudflare(client, settings, system, history, user_text, max_tokens)
+                try:
+                    text, tokens = await _cloudflare(client, settings, system, history, user_text, max_tokens)
+                except LLMError as exc:
+                    if "empty reply" not in str(exc):
+                        raise
+                    # محاولة واحدة بسقف أكبر بدل ما نرجّع للمستخدم «مش متاحة»
+                    text, tokens = await _cloudflare(client, settings, system, history,
+                                                     user_text, max(2000, max_tokens * 2))
                 log.info("cloudflare ok tokens=%s ms=%d", tokens,
                          int((time.perf_counter() - started) * 1000))
                 return Reply(text=text, provider="cloudflare", model=settings.cf_model,
@@ -2227,7 +2247,7 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE, requires_mod
                                             pepper=settings.invite_pepper)
                     if outcome["ok"]:
                         touch_user(user.id, user.username, user.first_name)
-                        await _send(message, "تمام، دخلت ✓\n\n" + START_INVITED)
+                        await _send(message, START_INVITED)
                         return False
                     await _send(message, _invite_refusal(outcome["reason"]))
                     return False
@@ -2413,7 +2433,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                     pepper=settings.invite_pepper)
             if outcome["ok"]:
                 touch_user(user.id, user.username, user.first_name)
-                await _send(message, "تمام، دخلت ✓\n\n" + START_INVITED)
+                await _send(message, START_INVITED)
                 return
             await _send(message, _invite_refusal(outcome["reason"]))
             return
