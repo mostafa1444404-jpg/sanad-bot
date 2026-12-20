@@ -5469,11 +5469,29 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             tool_reply = None
         if tool_reply:
             if tool_reply.startswith("https://api.qrserver.com"):
+                sent = False
                 try:
-                    await message.reply_photo(tool_reply, caption="كود QR جاهز")
-                    log.info("SANAD_TOOL kind=qr")
-                except TelegramError:
+                    async with httpx.AsyncClient(timeout=15) as client:
+                        resp = await client.get(tool_reply)
+                    if resp.status_code == 200 and resp.content:
+                        await message.reply_photo(photo=io.BytesIO(resp.content),
+                                                  caption="كود QR جاهز")
+                        sent = True
+                        log.info("SANAD_TOOL kind=qr bytes=%d", len(resp.content))
+                    else:
+                        log.warning("SANAD_QR http=%d", resp.status_code)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("SANAD_QR download failed: %s", type(exc).__name__)
+                if not sent:
+                    try:
+                        await message.reply_photo(tool_reply, caption="كود QR جاهز")
+                        sent = True
+                        log.info("SANAD_TOOL kind=qr via=url")
+                    except TelegramError as exc:
+                        log.warning("SANAD_QR url send failed: %s", exc)
+                if not sent:
                     await _send(message, tool_reply, disable_web_page_preview=True)
+                    log.warning("SANAD_TOOL kind=qr fallback=link")
             else:
                 await _send(message, tool_reply)
                 log.info("SANAD_TOOL chars=%d", len(tool_reply))
@@ -8536,7 +8554,10 @@ async def _reply_probe(questions: list[str]) -> bytes:
             except Exception:  # noqa: BLE001
                 tool_line = None
         if tool_line:
-            lines.append("A[tool]: %s" % tool_line.replace("\n", " ⏎ "))
+            if tool_line.startswith("https://api.qrserver.com"):
+                lines.append("A[tool qr]: would send the QR image itself (%d-char url)" % len(tool_line))
+            else:
+                lines.append("A[tool]: %s" % tool_line.replace("\n", " ⏎ "))
             continue
         quick_reply = _quick_plain(question)
         if quick_reply:
