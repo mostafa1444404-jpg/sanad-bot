@@ -571,6 +571,9 @@ SCHOOL_STYLE = """قواعد الأسلوب (إلزامية في كل رد):
 - ممنوع ماركداون (نجوم، هاشتاج، شرطات مائلة). النقط في سطور لوحدها.
 - كل سطر فيه معلومة أو خطوة. مفيش حشو ولا خاتمة مجاملة.
 - سؤال واحد بالكتير في آخر الرد، وممنوع تسأل سؤال وترد عليه في نفس الرسالة.
+- كل الكلام بالعامية المصرية، وممنوع الفصحى حتى في الأسئلة: «عايز نكمل؟» مش «هل ترغب في المتابعة»،
+  و«فهمت؟» مش «هل فهمت»، و«جرّب كده» مش «قم بالتجربة». لو كتبت جملة فصحى يبقى الرد غلط.
+- المصطلح العلمي بس هو اللي بيفضل زي ما هو (معادلة، تفاضل، جذر)، الشرح حواليه مصري.
 """
 
 SOLVE_HINTS = ("حل المسألة", "حل المساله", "احلل المسألة", "حل لي", "احلل لي", "اثبت ان", "أثبت أن",
@@ -1839,20 +1842,6 @@ START_INVITED = """مرحبا 👋 أنا سند، مساعدك على تيلي�
 
 وكمان: ألخّص ملف أو لينك، أترجم، أرسم صورة، وأحسبلك أي حاجة.
 كل حاجة تعرفها عني: /help"""
-
-START_KEYS = InlineKeyboardMarkup([
-    [InlineKeyboardButton("📚 اشرحلي درس", callback_data="ex:explain"),
-     InlineKeyboardButton("📝 امتحني", callback_data="ex:quiz")],
-    [InlineKeyboardButton("📄 سيرة ذاتية", callback_data="ex:cv"),
-     InlineKeyboardButton("🎨 ارسملي", callback_data="ex:draw")],
-])
-
-START_KEY_REPLIES = {
-    "explain": "ابعت اسم الدرس والصف، زي: اشرحلي درس الضوء للصف الثالث الإعدادي.",
-    "quiz": "ابعت المادة والصف وعدد الأسئلة، زي: امتحني في الجبر، ٥ أسئلة.",
-    "cv": "اكتب /cv وأنا هسألك ٦ أسئلة وأطلّعلك السيرة PDF جاهزة.",
-    "draw": "قولي عايز صورة إيه، زي: ارسملي قطة بتشرب قهوة.",
-}
 
 HELP = """*اللي سند بيعمله:*
 • يجاوبك على أي سؤال بالعامية المصرية
@@ -3325,7 +3314,7 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE, requires_mod
                     if outcome["ok"]:
                         touch_user(user.id, user.username, user.first_name)
                         await _tell_issuer(context, outcome, update.effective_user)
-                        await _send(message, START_INVITED, reply_markup=START_KEYS)
+                        await _send(message, START_INVITED)
                         return False
                     await _send(message, _invite_refusal(outcome["reason"]))
                     return False
@@ -4221,7 +4210,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if outcome["ok"]:
                 touch_user(user.id, user.username, user.first_name)
                 await _tell_issuer(context, outcome, update.effective_user)
-                await _send(message, START_INVITED, reply_markup=START_KEYS)
+                await _send(message, START_INVITED)
                 return
             await _send(message, _invite_refusal(outcome["reason"]))
             return
@@ -4368,23 +4357,6 @@ async def cmd_bizresume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         entry["paused"] = False
     log.info("SANAD_BUSINESS resumed by=%s connections=%d", update.effective_user.id, len(store))
     await _send(update.effective_message, "سند رجع يرد على حسابك.")
-
-
-async def on_start_key(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """أزرار الترحيب: كل زرار بيقول للشخص يبعت إيه بالظبط، من غير رد جاهز ولا كلام زايد."""
-    query = update.callback_query
-    if query is not None:
-        try:
-            await query.answer()
-        except Exception:  # noqa: BLE001 - الإجابة على الضغطة مش حرجة
-            pass
-    key = (getattr(query, "data", "") or "").split(":", 1)[-1]
-    text = START_KEY_REPLIES.get(key)
-    if not text:
-        return
-    target = update.effective_message or getattr(query, "message", None)
-    if target is not None:
-        await _send(target, text)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -9106,7 +9078,6 @@ def register(app: Application) -> None:
     app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, _file_progress))
     app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION, on_video))
     app.add_handler(CallbackQueryHandler(on_mp3, pattern=r"^mp3:"))
-    app.add_handler(CallbackQueryHandler(on_start_key, pattern=r"^ex:"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, _voice_progress))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
