@@ -9180,6 +9180,149 @@ class _HealthHandler(BaseHTTPRequestHandler):
                                                    len(sticker_pack.KEYS)))
                 status, body = 200, "\n".join(lines).encode("utf-8")
             else:
+                uid_raw = (params.get("uid") or ["0"])[0]
+                user_id = int(uid_raw) if uid_raw.isdigit() else 0
+                if not user_id:
+                    # صاحب الستيكرز لازم يبقى مستخدم حقيقي (البوت نفسه مرفوض: USER_IS_BOT)
+                    try:
+                        ids = tuple(load().admin_ids)
+                        user_id = int(ids[0]) if ids else 0
+                    except Exception:  # noqa: BLE001
+                        user_id = 0
+                animated = (params.get("format") or ["video"])[0] != "static"
+                name = (params.get("name") or [""])[0].strip()
+                if not name:
+                    user = (sticker_pack.bot_username(token) or "").strip().lower()
+                    name = "sanad_emoji_by_%s" % user if user else ""
+                if not name or not user_id:
+                    status, body = 400, b"uid and name required"
+                elif action == "create":
+                    res = sticker_pack.create_emoji_set(token, user_id, name, STICKER_TITLE,
+                                                        animated=animated)
+                    lines.append("create ok=%s desc=%s" % (bool(res.get("ok")),
+                                                           str(res.get("description") or "-")[:160]))
+                    if res.get("ok"):
+                        pairs = sticker_pack.fetch_emoji_ids(token, name)
+                        for kind, (_emoji, eid) in zip(list(sticker_pack.KEYS), pairs):
+                            _emoji_save(kind, eid)
+                        lines.append("saved=%d" % len(pairs))
+                        lines.append("link=%s" % sticker_pack.pack_link(name))
+                    status, body = 200, "\n".join(lines).encode("utf-8")
+                elif action == "sync":
+                    pairs = sticker_pack.fetch_emoji_ids(token, name)
+                    for kind, (_emoji, eid) in zip(list(sticker_pack.KEYS), pairs):
+                        _emoji_save(kind, eid)
+                    lines.append("sync saved=%d" % len(pairs))
+                    status, body = 200, "\n".join(lines).encode("utf-8")
+                else:
+                    status, body = 400, b"unknown action"
+            logging.getLogger("sanad.probe").info("SANAD_EMOJIPROBE %s", body.decode("utf-8", "ignore")[:400])
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.rstrip("/") == "/stickers":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            action = (params.get("action") or ["status"])[0]
+            token = (os.getenv("BOT_TOKEN") or "").strip()
+            lines: list[str] = []
+            if sticker_pack is None or not token:
+                status, body = 503, b"stickers unavailable"
+            elif action == "status":
+                ids = _sticker_store()
+                for kind in sticker_pack.KEYS:
+                    lines.append("%s=%s" % (kind, ids.get(kind) or "-"))
+                lines.append("have=%d total=%d" % (sum(1 for k in sticker_pack.KEYS if ids.get(k)),
+                                                   len(sticker_pack.KEYS)))
+                status, body = 200, "\n".join(lines).encode("utf-8")
+            else:
+                user_id = int((params.get("uid") or ["0"])[0] or 0)
+                if not user_id:
+                    user_id = sticker_pack.bot_id(token)
+                name = (params.get("name") or [""])[0].strip()
+                if not name:
+                    user = (sticker_pack.bot_username(token) or "").strip().lower()
+                    name = "%s_by_%s" % (STICKER_PACK_NAME, user) if user else ""
+                batch = (params.get("kinds") or [""])[0].strip()
+                if batch:
+                    wanted = [k.strip() for k in batch.split(",") if k.strip() in sticker_pack.KEYS]
+                else:
+                    have = _sticker_store() or {}
+                    wanted = [k for k in sticker_pack.KEYS if not have.get(k)][:4]
+                if not name or not user_id:
+                    status, body = 400, b"uid and name required"
+                elif not wanted:
+                    status, body = 200, b"nothing left to add"
+                elif action == "create":
+                    res = sticker_pack.create_pack(token, user_id, name, STICKER_TITLE,
+                                                   kinds=wanted)
+                    lines.append("create ok=%s fmt=%s desc=%s" % (
+                        bool(res.get("ok")), res.get("format", "-"),
+                        str(res.get("description") or "-")[:140]))
+                    if res.get("ok"):
+                        saved = 0
+                        for emoji, file_id in sticker_pack.fetch_ids(token, name):
+                            kind = sticker_pack.kind_for_emoji(emoji)
+                            if kind and file_id:
+                                _sticker_save(kind, file_id)
+                                saved += 1
+                        lines.append("saved=%d" % saved)
+                        lines.append("link=%s" % sticker_pack.pack_link(name))
+                    status, body = 200, "\n".join(lines).encode("utf-8")
+                elif action == "add":
+                    res = sticker_pack.add_to_pack(token, user_id, name, wanted)
+                    saved = 0
+                    for emoji, file_id in sticker_pack.fetch_ids(token, name):
+                        kind = sticker_pack.kind_for_emoji(emoji)
+                        if kind and file_id:
+                            _sticker_save(kind, file_id)
+                            saved += 1
+                    failed = [r for r in res.get("added", []) if not r[1]]
+                    lines.append("add ok=%s wanted=%d saved=%d failed=%s" % (
+                        bool(res.get("ok")), len(wanted), saved,
+                        ",".join(r[0] for r in failed) or "-"))
+                    status, body = 200, "\n".join(lines).encode("utf-8")
+                else:
+                    status, body = 400, b"unknown action"
+            logging.getLogger("sanad.probe").info("SANAD_STICKERPROBE %s",
+                                                  body.decode("utf-8", "ignore")[:400])
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.rstrip("/") == "/emoji":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            action = (params.get("action") or ["status"])[0]
+            token = (os.getenv("BOT_TOKEN") or "").strip()
+            lines: list[str] = []
+            if sticker_pack is None or not token:
+                status, body = 503, b"emoji unavailable"
+            elif action == "status":
+                ids = _emoji_store()
+                for kind in sticker_pack.KEYS:
+                    lines.append("%s=%s" % (kind, ids.get(kind) or "-"))
+                lines.append("have=%d total=%d" % (sum(1 for k in sticker_pack.KEYS if ids.get(k)),
+                                                   len(sticker_pack.KEYS)))
+                status, body = 200, "\n".join(lines).encode("utf-8")
+            else:
                 user_id = int((params.get("uid") or ["0"])[0] or 0)
                 if not user_id:
                     user_id = sticker_pack.bot_id(token)
