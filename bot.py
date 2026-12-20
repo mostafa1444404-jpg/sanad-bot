@@ -6522,10 +6522,12 @@ def set_persona_custom(user_id: int, style: str) -> None:
         try:
             with _pg_connect() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("DELETE FROM sanad_persona_custom WHERE user_id=%s", (uid,))
-            conn.commit()
+                    # UPDATE بدل DELETE: بعض قواعد البيانات بتمنع الحذف وبتسمح بالتعديل
+                    cur.execute("UPDATE sanad_persona_custom SET style='', updated=now()"
+                                " WHERE user_id=%s", (uid,))
+                conn.commit()
         except Exception as exc:  # noqa: BLE001
-            log.warning("SANAD_PERSONA clear failed: %s", type(exc).__name__)
+            log.warning("SANAD_PERSONA clear failed: %s", _pg_err(exc))
         return
     _PERSONA_CUSTOM[uid] = text
     if not _persona_custom_table():
@@ -6539,7 +6541,7 @@ def set_persona_custom(user_id: int, style: str) -> None:
             conn.commit()
         log.info("SANAD_PERSONA saved chars=%d", len(text))
     except Exception as exc:  # noqa: BLE001
-        log.warning("SANAD_PERSONA save failed: %s", type(exc).__name__)
+        log.warning("SANAD_PERSONA save failed: %s", _pg_err(exc))
 
 
 def get_persona_custom(user_id: int) -> str:
@@ -8859,10 +8861,10 @@ def _remind_pg_drop(rid: int) -> None:
     try:
         with _pg_connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM sanad_reminders WHERE id=%s", (int(rid),))
+                cur.execute("UPDATE sanad_reminders SET sent=1 WHERE id=%s", (int(rid),))
             conn.commit()
     except Exception as exc:  # noqa: BLE001
-        log.warning("SANAD_REMIND drop failed: %s", type(exc).__name__)
+        log.warning("SANAD_REMIND drop failed: %s", _pg_err(exc))
 
 
 def restore_reminders() -> int:
