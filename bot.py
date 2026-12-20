@@ -9637,14 +9637,16 @@ WEATHER_CODES = {
 async def _http_json(url: str, timeout: float = 8.0) -> dict | None:
     """نداء JSON بمهلة وإعادة محاولة واحدة. بيرجّع None بدل ما يرفع استثناء."""
     timeout_cfg = httpx.Timeout(timeout, connect=5.0)
+    host = urlparse(url).netloc
     for attempt in (1, 2):
         try:
             async with httpx.AsyncClient(timeout=timeout_cfg, follow_redirects=True) as client:
                 resp = await client.get(url)
                 if resp.status_code == 200:
                     return resp.json()
-        except (httpx.HTTPError, ValueError):
-            pass
+                log.warning("SANAD_HTTP host=%s status=%s try=%s", host, resp.status_code, attempt)
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("SANAD_HTTP host=%s error=%s try=%s", host, type(exc).__name__, attempt)
         if attempt == 1:
             await asyncio.sleep(0.4)
     return None
