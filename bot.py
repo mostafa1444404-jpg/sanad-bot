@@ -6503,7 +6503,7 @@ def _persona_custom_table() -> bool:
                 cur.execute("CREATE TABLE IF NOT EXISTS sanad_persona_custom ("
                             " user_id BIGINT PRIMARY KEY, style TEXT NOT NULL,"
                             " updated TIMESTAMPTZ DEFAULT now())")
-        conn.commit()
+            conn.commit()
         _PERSONA_CUSTOM_READY = True
         return True
     except Exception as exc:  # noqa: BLE001
@@ -6536,7 +6536,7 @@ def set_persona_custom(user_id: int, style: str) -> None:
                 cur.execute("INSERT INTO sanad_persona_custom(user_id,style) VALUES(%s,%s)"
                             " ON CONFLICT (user_id) DO UPDATE SET style=EXCLUDED.style, updated=now()",
                             (uid, text))
-        conn.commit()
+            conn.commit()
         log.info("SANAD_PERSONA saved chars=%d", len(text))
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_PERSONA save failed: %s", type(exc).__name__)
@@ -8831,7 +8831,7 @@ def _remind_pg() -> bool:
                             " id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, text TEXT NOT NULL,"
                             " due_epoch BIGINT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,"
                             " created_at TEXT NOT NULL)")
-        conn.commit()
+            conn.commit()
         _REMIND_PG_READY = True
         return True
     except Exception as exc:  # noqa: BLE001
@@ -8848,7 +8848,7 @@ def _remind_mirror(rid: int, user_id: int, text: str, due_epoch: int, created_at
                 cur.execute("INSERT INTO sanad_reminders(id,user_id,text,due_epoch,sent,created_at)"
                             " VALUES(%s,%s,%s,%s,0,%s) ON CONFLICT (id) DO NOTHING",
                             (int(rid), int(user_id), text, int(due_epoch), created_at))
-        conn.commit()
+            conn.commit()
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_REMIND mirror failed: %s", type(exc).__name__)
 
@@ -8860,7 +8860,7 @@ def _remind_pg_drop(rid: int) -> None:
         with _pg_connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM sanad_reminders WHERE id=%s", (int(rid),))
-        conn.commit()
+            conn.commit()
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_REMIND drop failed: %s", type(exc).__name__)
 
