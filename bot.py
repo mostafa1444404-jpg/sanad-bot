@@ -6478,6 +6478,17 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if link:
             await _handle_link(update, context, link)
             return
+        _style = style_reply(text)
+        if _style:
+            await _send(message, _style)
+            log.info("SANAD_STYLE chars=%d", len(_style))
+            return
+        _game = games_reply(text, message.chat_id, user.id,
+                            is_group=(getattr(message.chat, "type", "private") in ("group", "supergroup")))
+        if _game:
+            await _send(message, _game)
+            log.info("SANAD_GAME chars=%d", len(_game))
+            return
         if _needs_search(text):
             await _with_progress(message,"بدور على مصادر وبراجع اللي لقيته…",lambda: _handle_search_chat(update,context,text))
             return
@@ -9701,6 +9712,283 @@ async def _page_probe() -> tuple[int, bytes]:
     return 200, out.encode("utf-8")
 
 
+# ---------------------------------------------------------------- زخرفة وألعاب
+
+_ST_BOLD = "𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙𝐚𝐛𝐜𝐝𝐞𝐟𝐠𝐡𝐢𝐣𝐤𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳"
+_ST_ITALIC = "𝘈𝘉𝘊𝘋𝘌𝘍𝘎𝘏𝘐𝘑𝘒𝘓𝘔𝘕𝘖𝘗𝘘𝘙𝘚𝘛𝘜𝘝𝘞𝘟𝘠𝘡𝘢𝘣𝘤𝘥𝘦𝘧𝘨𝘩𝘪𝘫𝘬𝘭𝘮𝘯𝘰𝘱𝘲𝘳𝘴𝘵𝘶𝘷𝘸𝘹𝘺𝘻"
+_ST_SCRIPT = "𝓐𝓑𝓒𝓓𝓔𝓕𝓖𝓗𝓘𝓙𝓚𝓛𝓜𝓝𝓞𝓟𝓠𝓡𝓢𝓣𝓤𝓥𝓦𝓧𝓨𝓩𝓪𝓫𝓬𝓭𝓮𝓯𝓰𝓱𝓲𝓳𝓴𝓵𝓶𝓷𝓸𝓹𝓺𝓻𝓼𝓽𝓾𝓿𝔀𝔁𝔂𝔃"
+_ST_GOTHIC = "𝔄𝔅ℭ𝔇𝔈𝔉𝔊ℌℑ𝔍𝔎𝔏𝔐𝔑𝔒𝔓𝔔ℜ𝔖𝔗𝔘𝔙𝔚𝔛𝔜ℨ𝔞𝔟𝔠𝔡𝔢𝔣𝔤𝔥𝔦𝔧𝔨𝔩𝔪𝔫𝔬𝔭𝔮𝔯𝔰𝔱𝔲𝔳𝔴𝔵𝔶𝔷"
+_ST_MONO = "𝙰𝙱𝙲𝙳𝙴𝙵𝙶𝙷𝙸𝙹𝙺𝙻𝙼𝙽𝙾𝙿𝚀𝚁𝚂𝚃𝚄𝚅𝚆𝚇𝚈𝚉𝚊𝚋𝚌𝚍𝚎𝚏𝚐𝚑𝚒𝚓𝚔𝚕𝚖𝚗𝚘𝚙𝚚𝚛𝚜𝚝𝚞𝚟𝚠𝚡𝚢𝚣"
+_ST_ABC = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_ST_FRAMES = (("﴿", "﴾"), ("«", "»"), ("【", "】"), ("✧", "✧"), ("❈", "❈"))
+_ST_FRAME_EMOJI = (("🌸", "🌸"), ("✨", "✨"), ("🔥", "🔥"), ("💎", "💎"))
+_ST_DIGITS_AR = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+_ST_DIGITS_EN = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_ST_TASHKEEL = "\u064b\u064c\u064d\u064e\u064f\u0650\u0651\u0652"
+
+
+def st_map(text: str, alphabet: str) -> str:
+    """يحوّل الحروف اللاتينية لشكل مزخرف، ويسيب العربي والمسافات زي ما هو."""
+    out = []
+    for ch in text:
+        idx = _ST_ABC.find(ch)
+        out.append(alphabet[idx] if idx >= 0 else ch)
+    return "".join(out)
+
+
+def st_reverse(text: str) -> str:
+    return text[::-1]
+
+
+def st_clean_spaces(text: str) -> str:
+    return re.sub(r"[ \t]{2,}", " ", re.sub(r"\n{3,}", "\n\n", text)).strip()
+
+
+def st_light_tashkeel(text: str) -> str:
+    """تشكيل خفيف: شدة على الحرف المشدد المتوقع فقط، من غير تزويق كامل."""
+    words = {"الله": "اللّٰه", "محمد": "مُحَمَّد", "الرحمن": "الرَّحْمٰن", "كتاب": "كِتاب",
+             "مدرسة": "مَدْرَسة", "شكرا": "شُكرًا", "شكرًا": "شُكرًا", "يعني": "يَعني"}
+    parts = []
+    for word in text.split(" "):
+        parts.append(words.get(word.strip("،.!؟"), word))
+    return " ".join(parts)
+
+
+def st_digits_ar(text: str) -> str:
+    return text.translate(_ST_DIGITS_AR)
+
+
+def st_digits_en(text: str) -> str:
+    return text.translate(_ST_DIGITS_EN)
+
+
+def st_upper(text: str) -> str:
+    return text.upper()
+
+
+def zakhraf(text: str) -> str:
+    """٤ أشكال في رد واحد: خط مزخرف، إطار رموز، علامات، وإيموجي."""
+    body = (text or "").strip()[:120]
+    if not body:
+        return "ابعت النص بعد «زخرف:» وأنا أزخرفه."
+    lines = [
+        "١) " + st_map(body, _ST_BOLD),
+        "٢) " + st_map(body, _ST_SCRIPT),
+        "٣) " + st_map(body, _ST_GOTHIC),
+        "٤) " + _ST_FRAMES[0][0] + body + _ST_FRAMES[0][1] + "  " + _ST_FRAMES[1][0] + body + _ST_FRAMES[1][1],
+        "٥) " + _ST_FRAME_EMOJI[1][0] + " " + body + " " + _ST_FRAME_EMOJI[1][1],
+        "٦) " + st_map(body, _ST_MONO),
+    ]
+    return "\n".join(lines)
+
+
+STYLE_HINTS = ("زخرف", "زخرفة", "زخّرف")
+
+
+def style_reply(text: str) -> str | None:
+    """أدوات النص: زخرفة، عكس، كابس، تنظيف مسافات، أرقام عربي/إنجليزي."""
+    low = text.strip()
+    if any(h in low[:12] for h in STYLE_HINTS):
+        body = re.sub(r"^.*?(?:زخرف|زخرفة|زخّرف)\s*:?\s*", "", low, count=1).strip()
+        return zakhraf(body)
+    if low.startswith(("اعكس:", "اعكس :")):
+        return st_reverse(low.split(":", 1)[1].strip())
+    if low.startswith(("كابس:", "caps:")):
+        return st_upper(low.split(":", 1)[1].strip())
+    if low.startswith(("نظف:", "نظّف:")):
+        return st_clean_spaces(low.split(":", 1)[1])
+    if low.startswith(("أرقام عربي:", "ارقام عربي:")):
+        return st_digits_ar(low.split(":", 1)[1].strip())
+    if low.startswith(("أرقام إنجليزي:", "ارقام انجليزي:")):
+        return st_digits_en(low.split(":", 1)[1].strip())
+    if low.startswith(("تشكيل:", "شكّل:", "شكل:")):
+        return st_light_tashkeel(low.split(":", 1)[1].strip())
+    return None
+
+
+# ------------------------------------------------------------------ الألعاب
+
+GAMES = {"رقم": "خمن الرقم", "حجر": "حجر ورقة مقص", "ثقافة": "أسئلة ثقافية", "حروف": "كلمة من حروف"}
+GAMES_GROUP = {"رقم": "خمن الرقم", "x-o": "X-O"}
+GAME_QUIZ = [
+    ("ما هي عاصمة مصر؟", "القاهرة"),
+    ("كم عدد أيام السنة الميلادية؟", "365"),
+    ("ما هو أكبر كوكب في المجموعة الشمسية؟", "المشتري"),
+    ("من كتب رواية «الأيام»؟", "طه حسين"),
+    ("ما هو أطول نهر في العالم؟", "النيل"),
+    ("كم عدد قارات العالم؟", "7"),
+    ("ما هو العنصر الكيميائي الذي رمزه O؟", "الأكسجين"),
+    ("في أي سنة هبط الإنسان على القمر؟", "1969"),
+]
+GAME_WORDS = ["سند", "كتاب", "مدرسة", "قمر", "بحر", "شمس", "نور", "علم"]
+_games: dict[int, dict] = {}
+_game_points: dict[int, int] = {}
+_games_lock = threading.Lock()
+
+
+def game_points(user_id: int) -> int:
+    return int(_game_points.get(int(user_id), 0))
+
+
+def game_add_point(user_id: int) -> int:
+    _game_points[int(user_id)] = game_points(user_id) + 1
+    return _game_points[int(user_id)]
+
+
+def game_active(chat_id: int) -> dict | None:
+    return _games.get(int(chat_id))
+
+
+def game_stop(chat_id: int) -> None:
+    _games.pop(int(chat_id), None)
+
+
+def game_start(chat_id: int, kind: str, is_group: bool = False) -> str:
+    """يبدأ لعبة في المحادثة. في الجروبات: لعبة واحدة شغالة بس."""
+    with _games_lock:
+        if is_group and game_active(chat_id):
+            return "فيه لعبة شغالة في الجروب. خلصوها الأول أو اكتب «وقف اللعبة»."
+        if kind == "رقم":
+            target = secrets.randbelow(50) + 1
+            _games[int(chat_id)] = {"kind": "رقم", "target": target, "tries": 0}
+            return "لعبة خمن الرقم: اخترت رقم من ١ لـ٥٠. خمّن!"
+        if kind == "حجر":
+            _games[int(chat_id)] = {"kind": "حجر"}
+            return "حجر ورقة مقص: اكتب حجر أو ورقة أو مقص."
+        if kind == "ثقافة":
+            row = secrets.choice(GAME_QUIZ)
+            _games[int(chat_id)] = {"kind": "ثقافة", "q": row[0], "a": row[1]}
+            return "سؤال ثقافي:\n" + row[0]
+        if kind == "حروف":
+            word = secrets.choice(GAME_WORDS)
+            letters = list(word)
+            secrets.SystemRandom().shuffle(letters)
+            _games[int(chat_id)] = {"kind": "حروف", "word": word}
+            return "رتّب الحروف دي واكتب الكلمة: " + " - ".join(letters)
+        if kind == "x-o":
+            _games[int(chat_id)] = {"kind": "x-o", "board": [" "] * 9, "turn": "X"}
+            return ("X-O:\n" + _xo_board([" "] * 9) +
+                    "\nاكتب رقم الخانة (١-٩) عشان تحط X.")
+    return "اللعبة دي مش موجودة."
+
+
+def _xo_board(board: list[str]) -> str:
+    rows = []
+    for r in range(3):
+        rows.append(" | ".join((board[r * 3 + c] if board[r * 3 + c] != " " else str(r * 3 + c + 1))
+                               for c in range(3)))
+    return "\n".join(rows)
+
+
+def _xo_winner(board: list[str]) -> str | None:
+    lines = ((0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6))
+    for a, b, c in lines:
+        if board[a] != " " and board[a] == board[b] == board[c]:
+            return board[a]
+    return None
+
+
+def game_move(chat_id: int, user_id: int, text: str) -> str | None:
+    """بيرد على الحركة لو فيه لعبة شغالة، وإلا None."""
+    row = game_active(chat_id)
+    if not row:
+        return None
+    low = text.strip().lower()
+    if low in ("وقف اللعبة", "الغاء اللعبة", "إلغاء اللعبة"):
+        game_stop(chat_id)
+        return "اللعبة اتوقفت."
+    kind = row["kind"]
+    if kind == "رقم":
+        nums = re.findall(r"\d+", st_digits_en(low))
+        if not nums:
+            return None
+        guess = int(nums[0])
+        row["tries"] += 1
+        if guess == row["target"]:
+            game_stop(chat_id)
+            pts = game_add_point(user_id)
+            return "صح! الرقم كان %d في %d محاولة. نقاطك: %d" % (row["target"], row["tries"], pts)
+        hint = "أكبر" if row["target"] > guess else "أصغر"
+        return "لأ، الرقم %s من %d. جرّب تاني." % (hint, guess)
+    if kind == "حجر":
+        choice = next((c for c in ("حجر", "ورقة", "مقص") if c in low), None)
+        if not choice:
+            return None
+        bot = secrets.choice(("حجر", "ورقة", "مقص"))
+        wins = {("حجر", "مقص"), ("ورقة", "حجر"), ("مقص", "ورقة")}
+        if choice == bot:
+            return "أنا %s وانت %s — تعادل." % (bot, choice)
+        if (choice, bot) in wins:
+            return "أنا %s وانت %s — كسبت! نقاطك: %d" % (bot, choice, game_add_point(user_id))
+        return "أنا %s وانت %s — أنا كسبت." % (bot, choice)
+    if kind == "ثقافة":
+        if row["a"] in st_digits_en(low) or row["a"] in low:
+            game_stop(chat_id)
+            return "صح! نقاطك: %d" % game_add_point(user_id)
+        return "مش صح. الإجابة: %s" % row["a"]
+    if kind == "حروف":
+        if low == row["word"]:
+            game_stop(chat_id)
+            return "صح! الكلمة %s. نقاطك: %d" % (row["word"], game_add_point(user_id))
+        return "لأ، جرّب ترتيب تاني."
+    if kind == "x-o":
+        nums = re.findall(r"\d+", st_digits_en(low))
+        if not nums:
+            return None
+        idx = int(nums[0]) - 1
+        board = row["board"]
+        if idx < 0 or idx > 8 or board[idx] != " ":
+            return "الخانة دي مش فاضية. اختار رقم تاني."
+        board[idx] = "X"
+        win = _xo_winner(board)
+        if win:
+            game_stop(chat_id)
+            return "كسبت! 🎉\n" + _xo_board(board)
+        empty = [i for i, v in enumerate(board) if v == " "]
+        if not empty:
+            game_stop(chat_id)
+            return "تعادل.\n" + _xo_board(board)
+        board[secrets.choice(empty)] = "O"
+        win = _xo_winner(board)
+        if win == "O":
+            game_stop(chat_id)
+            return "أنا كسبت.\n" + _xo_board(board)
+        return _xo_board(board) + "\nدورك."
+    return None
+
+
+def games_menu(is_group: bool = False) -> str:
+    if is_group:
+        return ("اللي ينفع في الجروب: خمن الرقم، وX-O.\n"
+                "اكتب: العب رقم  أو  العب x-o\n"
+                "(لعبة واحدة شغالة في الجروب، واكتب «وقف اللعبة» عشان تخلص.)")
+    return ("اختار لعبة:\n"
+            "• العب رقم — خمن الرقم من ١ لـ٥٠\n"
+            "• العب حجر — حجر ورقة مقص\n"
+            "• العب ثقافة — سؤال وجواب\n"
+            "• العب حروف — رتّب حروف كلمة\n"
+            "ونقاطك بتزيد مع كل كسب.")
+
+
+def games_reply(text: str, chat_id: int, user_id: int, is_group: bool = False) -> str | None:
+    """يوجّه رسالة الألعاب: قائمة، بداية لعبة، أو حركة جوه لعبة شغالة."""
+    low = text.strip().lower()
+    if "العب معايا" in low or low in ("العب", "ألعاب", "العاب"):
+        return games_menu(is_group)
+    move = game_move(chat_id, user_id, text)
+    if move:
+        return move
+    m = re.search(r"العب\s+(رقم|حجر|ثقافة|حروف|x-o|xo)", low)
+    if m:
+        kind = m.group(1).replace("xo", "x-o")
+        if is_group and kind not in ("رقم", "x-o"):
+            return "في الجروبات: خمن الرقم وX-O بس. اكتب: العب رقم"
+        return game_start(chat_id, kind, is_group)
+    if low in ("نقاطي", "نقاطى"):
+        return "نقاطك: %d" % game_points(user_id)
+    return None
+
+
 async def _dl_probe(url: str, mode: str, height: int) -> tuple[int, bytes]:
     """فحص حي للتنزيل على سيرفر Render نفسه: بيقول نجح/فشل والسبب والحجم والاسم."""
     started = time.perf_counter()
@@ -10336,6 +10624,34 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             body = ("chars=%d\n%s" % (len(START_INVITED), START_INVITED)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path.rstrip("/") == "/fun":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            items = [q for q in params.get("q", []) if q.strip()][:12]
+            group = (params.get("group") or ["0"])[0] == "1"
+            chat = int((params.get("chat") or ["777"])[0] or 777)
+            uid = int((params.get("uid") or ["555"])[0] or 555)
+            lines = []
+            for q in items:
+                got = style_reply(q) or games_reply(q, chat, uid, is_group=group)
+                lines.append("Q: " + q)
+                lines.append("A: " + (got.replace("\n", " ⏎ ") if got else "[مفيش رد محلي — بيروح للموديل]"))
+            lines.append("points=%d" % game_points(uid))
+            body = "\n".join(lines).encode("utf-8")
+            logging.getLogger("sanad.probe").info("SANAD_FUNPROBE bytes=%d", len(body))
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
