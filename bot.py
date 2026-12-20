@@ -6141,6 +6141,16 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if _wants_song(text):
             await _handle_song(update, context, text)
             return
+        _link = first_url(text)
+        if _link and any(h in text.casefold() for h in SITE_REVIEW_HINTS):
+            await _with_progress(message, "بفتح اللينك وبقرا الصفحة…",
+                                 lambda: _site_review(update, context, _link))
+            return
+        _link = first_url(text)
+        if _link and any(h in text.casefold() for h in SITE_REVIEW_HINTS):
+            await _with_progress(message, "بفتح اللينك وبقرا الصفحة…",
+                                 lambda: _site_review(update, context, _link))
+            return
         link = only_url(text)
         if link:
             await _handle_link(update, context, link)
@@ -6260,6 +6270,107 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     await _answer(update, context, search_system(), prompt, max_tokens=700,
                   suffix=f"المصادر: {sources_line(results)}")
+
+
+SITE_REVIEW_HINTS = ("افحص", "راجع", "مراجعة", "قيّم", "قيم الموقع", "موقعي", "الموقع بتاعي",
+                     "رأيك في", "review")
+
+SITE_REVIEW_SYSTEM = """انت خبير مواقع مصري. هتاخد بيانات حقيقية اتقريت من صفحة ويب، وتطلع مراجعة عملية في ٥ بنود بالظبط:
+١) الرسالة: الموقع بيقول إيه في أول شاشة، وهل واضح للزائر في سطر.
+٢) المحتوى: ناقص إيه (من نحن / تواصل / أسعار / أسئلة شائعة) — قول الناقص بس.
+٣) التصميم والتجربة على الموبايل: من بنية الصفحة والعناصر اللي موجودة.
+٤) السرعة والحجم: من الرقم الحقيقي للحجم ووقت التحميل وعدد الطلبات.
+٥) تحسين الظهور: العنوان والوصف والعناوين.
+
+قواعد إلزامية:
+- كل بند معاه تعديل محدد يتعمل، مش كلام عام زي «حسّن التصميم».
+- استخدم الأرقام اللي في البيانات بس. ممنوع تخترع رقم أو ملاحظة مش موجودة.
+- لو حاجة مش متاحة في البيانات، اكتب «مش مقاس».
+- ممنوع ماركداون وممنوع مقدمة، وابدأ بالبند الأول على طول."""
+
+_ATTR_DESC = re.compile(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)', re.I)
+_ATTR_HREF = re.compile(r'href=["\']([^"\']+)', re.I)
+_ATTR_VIEWPORT = re.compile(r'name=["\']viewport', re.I)
+_ATTR_FONTS = re.compile(r'font-family:\s*([^;"}]+)')
+
+
+def _site_facts(url: str, status: int, seconds: float, size: int, html: str) -> str:
+    """ملخص تقني حقيقي من الصفحة: عنوان، وصف، عناوين، صور، لينكات، خطوط."""
+    import html as _html
+    title = (re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I) or [None, ""])[1]
+    desc = _ATTR_DESC.search(html)
+    heads = {}
+    for lvl in ("h1", "h2", "h3"):
+        found = re.findall(r"<%s[^>]*>(.*?)</%s>" % (lvl, lvl), html, re.S | re.I)
+        heads[lvl] = [" ".join(re.sub(r"<[^>]+>", " ", _html.unescape(t)).split()) for t in found][:8]
+    imgs = re.findall(r"<img[^>]*>", html, re.I)
+    no_alt = [i for i in imgs if "alt=" not in i.lower()]
+    socials = [u for u in _ATTR_HREF.findall(html)
+               if any(k in u for k in ("github", "linkedin", "twitter", "x.com", "facebook",
+                                       "instagram", "behance", "wa.me", "t.me", "youtube"))]
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+    text = " ".join(re.sub(r"<[^>]+>", " ", text).split())
+    lines = [
+        "الرابط: %s" % url,
+        "كود الحالة: %d · وقت التحميل: %.2f ثانية · الحجم: %d بايت" % (status, seconds, size),
+        "العنوان: %s" % (" ".join(_html.unescape(title or "").split())[:160] or "مفيش"),
+        "وصف الميتا: %s" % (_html.unescape(desc.group(1))[:200] if desc else "مفيش"),
+        "viewport: %s" % ("موجود" if _ATTR_VIEWPORT.search(html) else "ناقص"),
+        "h1: %s" % (" | ".join(heads["h1"])[:300] or "مفيش"),
+        "h2: %s" % (" | ".join(heads["h2"])[:300] or "مفيش"),
+        "h3: %s" % (" | ".join(heads["h3"])[:300] or "مفيش"),
+        "عدد الصور: %d · من غير alt: %d" % (len(imgs), len(no_alt)),
+        "فورم: %d · mailto: %d · لينكات سوشيال: %d · لينكات كلها: %d" % (
+            len(re.findall(r"<form", html, re.I)), html.lower().count("mailto:"),
+            len(socials), len(_ATTR_HREF.findall(html))),
+        "سكربتات: %d · ملفات CSS: %d" % (len(re.findall(r"<script", html, re.I)),
+                                          len(re.findall(r"<link[^>]+stylesheet", html, re.I))),
+        "خطوط: %s" % (", ".join(sorted({f.strip() for f in _ATTR_FONTS.findall(html)})[:4]) or "مفيش"),
+        "أول ٦٠٠ حرف من نص الصفحة: %s" % text[:600],
+    ]
+    return "\n".join(lines)
+
+
+async def _site_review(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    """يفتح اللينك فعلًا (٨ ثواني حد أقصى) ويطلع مراجعة عملية من بيانات حقيقية."""
+    message = update.effective_message
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=5.0),
+                                     follow_redirects=True) as client:
+            async with client.stream("GET", url, headers={
+                    "User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}) as resp:
+                status = resp.status_code
+                chunks, total = [], 0
+                async for chunk in resp.aiter_bytes():
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= 3_000_000:
+                        break
+                body = b"".join(chunks)
+                ctype = (resp.headers.get("content-type") or "").lower()
+    except httpx.TimeoutException:
+        await _send(message, "اللينك مافتحش في ٨ ثواني (مهلة). جرّب تاني أو ابعت لينك تاني.")
+        return
+    except httpx.HTTPError as exc:
+        await _send(message, "مش قادر أوصل للينك: %s" % type(exc).__name__)
+        return
+    seconds = time.perf_counter() - started
+    if status >= 400:
+        await _send(message, "اللينك رد بكود %d. غالبًا الصفحة مش موجودة أو محتاجة تسجيل دخول "
+                             "أو الموقع مانع القراءة الآلية. جرّب لينك تاني." % status)
+        return
+    if "html" not in ctype and "text" not in ctype:
+        await _send(message, "اللينك مش صفحة ويب (النوع: %s)." % (ctype.split(";")[0] or "غير معروف"))
+        return
+    html = body.decode("utf-8", errors="ignore")
+    facts = _site_facts(url, status, seconds, len(body), html)
+    log.info("SANAD_SITE_REVIEW status=%d bytes=%d ms=%d", status, len(body), int(seconds * 1000))
+    await _answer(
+        update, context, SITE_REVIEW_SYSTEM,
+        "دي بيانات حقيقية من الصفحة. اعمل المراجعة الخمسة بنود:\n" + facts,
+        max_tokens=1200, remember="(مراجعة موقع) " + url,
+    )
 
 
 async def _handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
