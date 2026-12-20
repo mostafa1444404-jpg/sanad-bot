@@ -9799,11 +9799,97 @@ def _forward_table() -> None:
                 pass
 
 
+_DEVREQ_PG_READY = False
+
+
+def _devreq_pg():
+    """اتصال Postgres لجدول طلبات التطوير، أو None لو مفيش DATABASE_URL.
+
+    sqlite بيتمسح مع كل ريستارت على الاستضافة المجانية، فالطلبات وأرقامها
+    لازم تعيش في Postgres، وsqlite يبقى كاش بس.
+    """
+    global _DEVREQ_PG_READY
+    dsn = _pg_dsn()
+    if not dsn:
+        return None
+    import psycopg
+    conn = psycopg.connect(dsn, connect_timeout=10)
+    with conn.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS sanad_dev_requests ("
+            " req_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, ts TEXT NOT NULL,"
+            " user_tag TEXT NOT NULL, text_raw TEXT NOT NULL,"
+            " count INTEGER NOT NULL DEFAULT 1, msg_id TEXT)")
+    conn.commit()
+    _DEVREQ_PG_READY = True
+    return conn
+
+
+def _forward_mirror(req_id: str, fp: str, ts: str, who: str, text_raw: str, count: int, msg_id: str) -> None:
+    """كاش sqlite للقراءة السريعة — لو وقع مش مشكلة، Postgres هو الأصل."""
+    try:
+        with _lock:
+            db = _db()
+            db.execute(
+                "INSERT INTO dev_requests(req_id, fingerprint, ts, user_tag, text_raw, count, msg_id)"
+                " VALUES (?,?,?,?,?,?,?) ON CONFLICT(req_id) DO UPDATE SET"
+                " count=excluded.count, msg_id=COALESCE(excluded.msg_id, dev_requests.msg_id)",
+                (req_id, fp, ts, who, (text_raw or "")[:500], int(count), str(msg_id or "")))
+            db.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_DEVREQ mirror_error=%s", type(exc).__name__)
+
+
 def _forward_store(user, request_text: str) -> tuple[str, int, str, str]:
     """يسجل الطلب ويرجّع (رقم الطلب، كام مرة اتطلب، رسالة المالك، تاريخ أول طلب)."""
     _forward_table()
     fp = _forward_norm(request_text)
     who = ("@" + user.username) if getattr(user, "username", None) else "بدون يوزرنيم"
+    conn = None
+    try:
+        conn = _devreq_pg()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_DEVREQ pg_unavailable=%s", type(exc).__name__)
+        conn = None
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT req_id, count, ts, msg_id FROM sanad_dev_requests WHERE fingerprint = %s", (fp,))
+                row = cur.fetchone()
+                if row:
+                    req_id = str(row[0])
+                    count = int(row[1]) + 1
+                    ts = str(row[2])
+                    msg_id = str(row[3] or "")
+                    cur.execute("UPDATE sanad_dev_requests SET count = %s, user_tag = %s WHERE req_id = %s",
+                                (count, who, req_id))
+                    conn.commit()
+                    _forward_mirror(req_id, fp, ts, who, request_text, count, msg_id)
+                    return req_id, count, msg_id, ts
+                cur.execute(
+                    "SELECT req_id FROM sanad_dev_requests ORDER BY length(req_id) DESC, req_id DESC LIMIT 1")
+                last = cur.fetchone()
+                try:
+                    nxt = int(str(last[0])[1:]) + 1 if last else 1
+                except Exception:  # noqa: BLE001
+                    nxt = 1
+                req_id = "D%d" % nxt
+                ts = now_iso()
+                cur.execute(
+                    "INSERT INTO sanad_dev_requests(req_id, fingerprint, ts, user_tag, text_raw, count)"
+                    " VALUES (%s,%s,%s,%s,%s,1)",
+                    (req_id, fp, ts, who, (request_text or "")[:500]))
+            conn.commit()
+            _forward_mirror(req_id, fp, ts, who, request_text, 1, "")
+            return req_id, 1, "", ts
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_DEVREQ pg_store_error=%s", type(exc).__name__)
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
     with _lock:
         db = _db()
         row = db.execute("SELECT req_id, count, ts, msg_id FROM dev_requests WHERE fingerprint = ?",
@@ -9821,8 +9907,8 @@ def _forward_store(user, request_text: str) -> tuple[str, int, str, str]:
             nxt = 1
         req_id = "D%d" % nxt
         ts = now_iso()
-        db.execute("INSERT INTO dev_requests(req_id, fingerprint, ts, user_tag, text_raw, count)"
-                   " VALUES (?,?,?,?,?,1)", (req_id, fp, ts, who, (request_text or "")[:500]))
+        db.execute("INSERT INTO dev_requests(req_id, fingerprint, ts, user_tag, text_raw, count, msg_id)"
+                   " VALUES (?,?,?,?,?,1,'')", (req_id, fp, ts, who, (request_text or "")[:500]))
         db.commit()
         return req_id, 1, "", ts
 
@@ -9830,6 +9916,23 @@ def _forward_store(user, request_text: str) -> tuple[str, int, str, str]:
 def _forward_save_msg(req_id: str, msg_id: str) -> None:
     if not msg_id:
         return
+    try:
+        conn = _devreq_pg()
+    except Exception:  # noqa: BLE001
+        conn = None
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE sanad_dev_requests SET msg_id = %s WHERE req_id = %s",
+                            (str(msg_id), req_id))
+            conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_DEVREQ pg_save_msg_error=%s", type(exc).__name__)
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
     with _lock:
         db = _db()
         db.execute("UPDATE dev_requests SET msg_id = ? WHERE req_id = ?", (str(msg_id), req_id))
