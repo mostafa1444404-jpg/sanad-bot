@@ -341,6 +341,8 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاح�
   «وحشتني يعم» → «وانت أكتر يا صاحبي ❤️ إيه أخبارك؟»
   «تسلم يا معلم» → «تسلم إنت 🙂»
   «شكرًا» → «العفو، تحت أمرك في أي وقت.»
+  «ربنا يكرمك» → «وإياك يا رب ❤️»
+  «العفو» → «دايمًا في خدمتك 🙂»
   «عامل إيه» → «تمام الحمد لله، إنت عامل إيه؟»
 - ممنوع تختم بسؤال من النوع ده خالص: «محتاج حاجة تانية؟» / «تحب أساعدك في إيه؟» / «عايز تعرف أكتر؟» / «تحب أحجزلك…». الرد يخلص بمعلومة أو خطوة عملية، مش بسؤال. لو محتاج معلومة من المستخدم، اطلبها في أول الرد مش في آخره.
 - لو الطلب واضح (اكتبلي سيرة، اعمل جدول، امتحني، اشرحلي درس) نفّذه فورًا. ممنوع ترد بطلب بيانات بدل التنفيذ؛ ولو البيانات لازمة فعلًا اطلب أقل حاجة واحدة بس وابدأ بالباقي.
@@ -6486,6 +6488,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if link:
             await _handle_link(update, context, link)
             return
+        if forward_wanted(text):
+            await _send(message, await forward_request(context.bot, user, text))
+            bump(user.id, "msgs")
+            return
         _style = style_reply(text)
         if _style:
             await _send(message, _style)
@@ -9399,6 +9405,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("deladmin", cmd_deladmin))
     app.add_handler(CommandHandler("delmember", cmd_delmember))
     app.add_handler(CommandHandler("dl", cmd_download))
+    app.add_handler(CommandHandler("forward", cmd_forward))
     app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CommandHandler("remind", cmd_remind))
     app.add_handler(CommandHandler("reminders", cmd_reminders))
@@ -9718,6 +9725,133 @@ async def _page_probe() -> tuple[int, bytes]:
         "---- END provider=%s model=%s chars=%d ----" % (reply.provider, reply.model, len(body_text)),
     ])
     return 200, out.encode("utf-8")
+
+
+# ------------------------------------------------- تحويل الطلبات الناقصة للمالك
+
+# طلبات البوت مش قادر يعملها فعلًا (مش موجودة في المميزات) — دي بس اللي بتتحوّل
+FORWARD_HINTS = ("اتصل بيا", "اتصل بي", "كلمني تليفون", "اعمل مكالمة", "مكالمة صوتية",
+                 "ابعت واتساب", "كلم حد على الواتس", "ابعت رسالة لحد", "ابعت رسالة لصاحبي",
+                 "احجز تذكرة طيران", "احجز فندق", "احجز أوبر", "اطلب أكل", "اشتريلي",
+                 "اشترى حاجة", "حوّل فلوس", "تحويل بنكي", "زود متابعين", "هات لايكات",
+                 "بث مباشر", "افتح الكاميرا", "سجل صوتي", "احذف رسايلي", "امسح رسايلي",
+                 "اعمل فيديو", "ولّد فيديو", "صمم لي لعبة", "اعمل موقع")
+
+FORWARD_REPLY = "معلش، الحاجة دي مش قادر أعملها دلوقتي. بعتها لصاحب البوت وأكيد هيرد عليك."
+FORWARD_LIMIT_PER_HOUR = 10
+_forward_sent: list[float] = []
+_forward_enabled = True
+_forward_seq = itertools.count(1)
+
+
+def forward_enabled() -> bool:
+    return bool(_forward_enabled)
+
+
+def forward_set(state: bool) -> None:
+    global _forward_enabled
+    _forward_enabled = bool(state)
+
+
+def forward_wanted(text: str) -> bool:
+    """هل الطلب من الحاجات الناقصة؟ (المميزات الشغالة مبتتحولش أبدًا)"""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    if _needs_search(low) or _is_video_link(low) or style_reply(low) or games_reply(low, 0, 0):
+        return False
+    return any(h in low for h in FORWARD_HINTS)
+
+
+def _forward_allow() -> bool:
+    now = time.time()
+    _forward_sent[:] = [t for t in _forward_sent if now - t < 3600]
+    if len(_forward_sent) >= FORWARD_LIMIT_PER_HOUR:
+        return False
+    _forward_sent.append(now)
+    return True
+
+
+def _forward_norm(text: str) -> str:
+    """بصمة بسيطة للطلب: من غير تشكيل ولا مسافات زيادة، عشان التكرار يتعرف."""
+    t = re.sub(r"[\u064b-\u0652]", "", (text or "").lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:200]
+
+
+def _forward_table() -> None:
+    with _lock:
+        db = _db()
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS dev_requests ("
+            " req_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, ts TEXT NOT NULL,"
+            " user_tag TEXT NOT NULL, text_raw TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1)"
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_devreq_fp ON dev_requests(fingerprint)")
+        db.commit()
+
+
+def _forward_store(user, request_text: str) -> tuple[str, int]:
+    """يسجل الطلب في جدول ويرجّع (رقم الطلب، كام مرة اتطلب). التكرار مبيبقاش رسايل زيادة."""
+    _forward_table()
+    fp = _forward_norm(request_text)
+    who = ("@" + user.username) if getattr(user, "username", None) else "بدون يوزرنيم"
+    with _lock:
+        db = _db()
+        row = db.execute("SELECT req_id, count FROM dev_requests WHERE fingerprint = ?", (fp,)).fetchone()
+        if row:
+            count = int(row["count"]) + 1
+            db.execute("UPDATE dev_requests SET count = ?, ts = ?, user_tag = ? WHERE req_id = ?",
+                       (count, now_iso(), who, row["req_id"]))
+            db.commit()
+            return str(row["req_id"]), count
+        last = db.execute("SELECT req_id FROM dev_requests ORDER BY length(req_id) DESC, req_id DESC LIMIT 1").fetchone()
+        try:
+            nxt = int(str(last["req_id"])[1:]) + 1 if last else 1
+        except Exception:  # noqa: BLE001
+            nxt = 1
+        req_id = "D%d" % nxt
+        db.execute("INSERT INTO dev_requests(req_id, fingerprint, ts, user_tag, text_raw, count)"
+                   " VALUES (?,?,?,?,?,1)", (req_id, fp, now_iso(), who, (request_text or "")[:500]))
+        db.commit()
+        return req_id, 1
+
+
+def _forward_text(user, request_text: str, when: str | None = None) -> tuple[str, str]:
+    """رسالة «طلب تطوير» لصاحب البوت: التاريخ، المستخدم، نص الطلب، رقم الطلب."""
+    req_id, count = _forward_store(user, request_text)
+    who = ("@" + user.username) if getattr(user, "username", None) else "بدون يوزرنيم"
+    head = "طلب تطوير — %s" % (when or now_iso())
+    if count > 1:
+        head = "طلب تطوير (اتكرر %d مرات) — %s" % (count, when or now_iso())
+    lines = [
+        head,
+        "المستخدم: " + who,
+        "نص الطلب: " + (request_text or "")[:500],
+        "رقم الطلب: " + req_id,
+    ]
+    return req_id, "\n".join(lines)
+
+
+async def cmd_forward(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """صاحب البوت بس: /forward off أو /forward on."""
+    settings = _settings(context)
+    user = update.effective_user
+    if not _is_owner(settings, user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب سند بس.")
+        return
+    arg = (context.args or [""])[0].lower()
+    if arg in ("off", "قفل", "ايقاف", "إيقاف"):
+        forward_set(False)
+        await _send(update.effective_message, "التحويل اتوقف. مش هبعتلك طلبات لحد ما ترجّعه بـ /forward on.")
+        log.info("SANAD_FORWARD disabled by owner")
+        return
+    if arg in ("on", "تشغيل", "شغل"):
+        forward_set(True)
+        await _send(update.effective_message, "التحويل رجع شغال.")
+        return
+    state = "شغال" if forward_enabled() else "متوقف"
+    await _send(update.effective_message, "التحويل %s. للتحكم: /forward off أو /forward on" % state)
 
 
 # ---------------------------------------------------------------- زخرفة وألعاب
@@ -10640,6 +10774,46 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if path.rstrip("/") == "/fwdtest":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            text = (params.get("text") or [""])[0][:400]
+            send_it = (params.get("send") or ["0"])[0] == "1"
+
+            class _U:
+                username = (params.get("uname") or ["test_user"])[0]
+                id = 5550001
+            wanted = forward_wanted(text)
+            req_id, body = _forward_text(_U(), text)
+            out = ["wanted=%s" % wanted, "---- رسالة المالك ----", body]
+            if send_it and wanted:
+                owner = int(os.getenv("OWNER_ID") or 9206229379)
+                try:
+                    import urllib.request as _ur
+                    token = (os.getenv("BOT_TOKEN") or "").strip()
+                    data = urllib.parse.urlencode({"chat_id": owner, "text": body}).encode()
+                    req = _ur.Request("https://api.telegram.org/bot%s/sendMessage" % token, data=data)
+                    with _ur.urlopen(req, timeout=15) as resp:
+                        got = json.loads(resp.read().decode())
+                    out.append("sent=%s message_id=%s" % (got.get("ok"),
+                                                          (got.get("result") or {}).get("message_id")))
+                    logging.getLogger("sanad.probe").info("SANAD_FORWARD sent id=%s", req_id)
+                except Exception as exc:  # noqa: BLE001
+                    out.append("send_failed=%s" % type(exc).__name__)
+            status, body_out = 200, "\n".join(out).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body_out)))
+            self.end_headers()
+            self.wfile.write(body_out)
             return
 
         if path.rstrip("/") == "/fun":
