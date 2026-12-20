@@ -4771,7 +4771,12 @@ def _is_video_link(text: str) -> str | None:
     if not m:
         return None
     url = m.group(0).rstrip(").,»\"'")
-    host = urlparse(url).netloc.replace("www.", "").lower()
+    parts = urlparse(url)
+    host = parts.netloc.replace("www.", "").lower()
+    if "@" in host or ":" in host:
+        return None
+    if any(seg in parts.path.lower() for seg in ("/login", "/signup", "/accounts")):
+        return None
     if any(host == h or host.endswith("." + h) for h in VIDEO_HOSTS):
         return url
     return None
@@ -4872,11 +4877,76 @@ def _dl_quality_buttons(token: str) -> InlineKeyboardMarkup:
 
 
 async def _dl_menu(message, url: str) -> None:
-    """سطر قصير + أزرار. مفيش تنزيل قبل ما يختار."""
-    token = _dl_new_ticket(url)
+    """سطر قصير + أزرار. مفيش تنزيل قبل ما يختار. وبيتبع تحويل /share/ الأول."""
+    final = await _dl_resolve(_dl_clean(url))
+    token = _dl_new_ticket(final)
+    host = _dl_host(final)
+    kind = "ريل" if "/reel/" in final else ("بوست" if "/p/" in final else "فيديو")
+    await _send(message, "اللينك من %s (%s). عايز إيه؟" % (host or "الموقع", kind),
+                reply_markup=_dl_buttons(token, _dl_has_images(final)),
+                disable_web_page_preview=True)
+
+
+SHARE_HOSTS = ("instagram.com", "instagr.am", "tiktok.com", "facebook.com", "fb.watch",
+               "x.com", "twitter.com", "t.co", "pin.it", "pinterest.com", "snapchat.com")
+
+
+_DL_TRACK_PARAMS = ("igsh", "igshid", "mibextid", "tracking", "fbclid", "utm_source", "utm_medium",
+                    "utm_campaign", "is_from_webapp", "sender_device", "web_id", "_r", "_t", "share_id")
+
+
+def _dl_clean(url: str) -> str:
+    """يشيل باراميترات التتبع من اللينك قبل أي محاولة تنزيل."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        keep = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+                if k.lower() not in _DL_TRACK_PARAMS]
+        query = urllib.parse.urlencode(keep)
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+    except Exception:  # noqa: BLE001
+        return url
+
+
+async def _dl_resolve(url: str) -> str:
+    """لينكات /share/ بتحوّل لصفحة. بنتبع التحويل ونرجّع اللينك الحقيقي (reel/post/video)."""
     host = _dl_host(url)
-    await _send(message, "اللينك من %s. عايز إيه؟" % (host or "الموقع"),
-                reply_markup=_dl_buttons(token, _dl_has_images(url)))
+    needs = "/share/" in url or host in ("vt.tiktok.com", "vm.tiktok.com", "t.co", "pin.it", "fb.watch")
+    if not needs:
+        return url
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=6.0),
+                                     follow_redirects=True,
+                                     headers={"User-Agent": UA}) as client:
+            resp = await client.get(url)
+            final = str(resp.url)
+            log.info("SANAD_DL resolve to_host=%s", _dl_host(final))
+            return final or url
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_DL resolve failed %s", type(exc).__name__)
+        return url
+
+
+def _dl_fail_text(reason: str, url: str) -> str:
+    """كل حالة ليها سببها. إنستجرام له كلامه الخاص لأنه بيطلب حساب."""
+    host = _dl_host(url)
+    ig = "instagram" in host
+    if reason == "login":
+        if ig:
+            return ("إنستجرام بيمنع تنزيل الفيديو من غير تسجيل دخول، وده رد إنستجرام نفسه مش عطل عندي. "
+                    "أقدر أطلّعلك صور البوست لو فيه صور، أو اسم الأغنية وروابطها الرسمية.")
+        return "المنصة دي بتطلب تسجيل دخول للتنزيل، ومش بستخدم حسابك ولا بحفظه."
+    if reason == "botcheck":
+        return ("المنصة شايفة سيرفر البوت كبوت وطالبة تسجيل دخول، فالتنزيل من هنا مقفول. "
+                "نزّل الفيديو من تطبيق المنصة على تليفونك.")
+    if reason == "unavailable":
+        return "المنشور ده مش متاح (خاص، أو اتحذف، أو محظور في بلد السيرفر). جرّب لينك تاني."
+    if reason == "timeout":
+        return "التنزيل خد وقت أطول من المسموح ووقف. جرّب فيديو أقصر، أو جرّب تاني بعد شوية."
+    if reason == "too_big":
+        return "الفيديو أكبر من حد تيليجرام (٥٠ ميجا) حتى بأصغر جودة. جرّب فيديو أقصر."
+    if reason == "no_output":
+        return "المنصة ردّت بس مفيش ملف خرج. جرّب لينك تاني."
+    return "المنصة رفضت التنزيل من سيرفر البوت. جرّب لينك تاني."
 
 
 async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None = None,
@@ -4925,6 +4995,9 @@ async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None 
             reason = "timeout"
         elif "requested format" in errtext:
             reason = "no_output"
+        elif ("login" in errtext or "logged-in" in errtext or "cookies" in errtext
+              or "empty media response" in errtext or "http error 401" in errtext):
+            reason = "login"
         lastline = errtext.strip().splitlines()[-1] if errtext.strip() else ""
         log.info("SANAD_VIDEO failed code=%s reason=%s err=%s", proc.returncode, reason,
                  re.sub(r"https?://\S+", "-", lastline)[:140])
@@ -4986,7 +5059,7 @@ async def _dl_send_video(message, url: str, want_q: int | None) -> None:
         if extra != "too_big":
             break
     log.info("SANAD_VIDEO told_user reason=%s", last)
-    await _send(message, VIDEO_FAIL_LINES.get(last, VIDEO_FAIL_LINES["refused"]))
+    await _send(message, _dl_fail_text(last, url))
 
 
 async def _dl_send_audio(message, url: str) -> None:
@@ -4997,7 +5070,7 @@ async def _dl_send_audio(message, url: str) -> None:
         got = await _fetch_media(url, audio=True, client_hint="android")
         path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
     if not path:
-        await _send(message, VIDEO_FAIL_LINES.get(extra, VIDEO_FAIL_LINES["refused"]))
+        await _send(message, _dl_fail_text(extra, url))
         return
     title = extra or "صوت"
     try:
@@ -6301,14 +6374,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
     if vidsong:
         await _handle_video_song(update, context, vidsong)
-    elif vidlink and (_wants_download(text) or _is_youtube_link(vidlink)):
+    elif vidlink:
         # لينك فيديو: منيو أزرار الأول (فيديو/صوت/صور)، والتنزيل بعد اختياره
         await _dl_menu(message, vidlink)
     elif social:
         provider, link = social
-        labels = {'tiktok':'تيك توك','instagram':'إنستجرام','facebook':'فيسبوك'}
-        detail = ('لو «حفظ الفيديو» ظاهر في قائمة المشاركة، احفظ النسخة اللي التطبيق بيوفرها. لو مش ظاهر، مش هحاول أنزّله.' if provider=='tiktok' else 'لو التطبيق نفسه مديك خيار تنزيل، استخدمه. سند ما بيقدرش يجيب ملف أو يضمن جودة من اللينك ده.')
-        await _send(message, f"افتح المنشور في {labels[provider]}:\n{link}\n{detail}",disable_web_page_preview=True)
+        # كل منصة مدعومة بتاخد منيو أزرار التنزيل، مش رسالة «مش قادر»
+        await _dl_menu(message, link)
     elif song is not None or clarify:
         pending = context.application.bot_data.setdefault('song_refinement', {})
         stamp = time.monotonic()
@@ -9632,6 +9704,7 @@ async def _page_probe() -> tuple[int, bytes]:
 async def _dl_probe(url: str, mode: str, height: int) -> tuple[int, bytes]:
     """فحص حي للتنزيل على سيرفر Render نفسه: بيقول نجح/فشل والسبب والحجم والاسم."""
     started = time.perf_counter()
+    url = await _dl_resolve(_dl_clean(url))
     if mode == "audio":
         got = await _fetch_media(url, audio=True)
     else:
