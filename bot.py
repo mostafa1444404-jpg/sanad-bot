@@ -11646,6 +11646,24 @@ class _HealthHandler(BaseHTTPRequestHandler):
                         out.append("A: error=%s" % type(exc).__name__)
                 elif forward_wanted(text):
                     out.append("A: " + FORWARD_REPLY)
+                elif daily_tools is not None:
+                    money = None
+                    try:
+                        money = daily_tools.currency_query(text)
+                    except Exception:  # noqa: BLE001
+                        money = None
+                    if money:
+                        try:
+                            out.append("A[tool-currency]: " + asyncio.run(tool_currency(*money)))
+                        except Exception as exc:  # noqa: BLE001
+                            out.append("A: currency_error=%s" % type(exc).__name__)
+                    else:
+                        try:
+                            tool_reply = daily_tools.handle(text)
+                        except Exception:  # noqa: BLE001
+                            tool_reply = None
+                        out.append("A[tool]: " + tool_reply if tool_reply
+                                   else "A: [مش من الحالات دي — بيروح للموديل]")
                 else:
                     out.append("A: [مش من الحالات دي — بيروح للموديل]")
             body = "\n".join(out).encode("utf-8")
