@@ -6622,6 +6622,21 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     async with _user_lock(user.id):
         pending_song = context.application.bot_data.get("video_song_pending", {})
+        _watch = _friend_watch.pop(user.id, None)
+        if _watch and time.monotonic() - _watch.get("at", 0) < 86400:
+            try:
+                _owner = int(os.getenv("OWNER_ID") or 9206229379)
+                await context.bot.send_message(
+                    chat_id=_owner,
+                    text="المستلم رد على رسالة سند. الطلب جاي من مستخدم %s." % _watch.get("from"))
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_FRIEND owner_notify_failed=%s", type(exc).__name__)
+        _call = CALL_PENDING_S.pop(user.id, None)
+        if _call and text and _is_yes(text) and time.monotonic() - _call.get("at", 0) < CALL_PENDING_TTL:
+            await _answer(update, context, CALL_DRAFT_SYSTEM,
+                          "الرسالة اللي هو عايز يقولها: " + (_call.get("text") or "")[:300],
+                          max_tokens=220)
+            return
         row = pending_song.pop(user.id, None)
         if row and text and not _is_video_link(text) and len(text) <= 80 and not text.startswith("/"):
             await _handle_song(update, context, f"{text} {row.get('artist', '')}".strip())
@@ -6642,6 +6657,23 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         link = only_url(text)
         if link:
             await _handle_link(update, context, link)
+            return
+        if getattr(message.chat, "type", "") == "private" and _friend_wanted(text):
+            await _friend_help(update, context, text)
+            bump(user.id, "msgs")
+            return
+        if getattr(message.chat, "type", "") == "private" and _call_wanted(text):
+            CALL_PENDING_S[user.id] = {"at": time.monotonic(), "text": text}
+            if forward_wanted(text):
+                await forward_request(context.bot, user, text)
+            await _send(message, CALL_REPLY)
+            bump(user.id, "msgs")
+            return
+        if getattr(message.chat, "type", "") == "private" and _hotel_wanted(text):
+            if forward_wanted(text):
+                await forward_request(context.bot, user, text)
+            await _hotel_help(update, context, text)
+            bump(user.id, "msgs")
             return
         if forward_wanted(text) and getattr(message.chat, "type", "") == "private":
             await _send(message, await forward_request(context.bot, user, text))
@@ -9594,6 +9626,7 @@ def register(app: Application) -> None:
     app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, _file_progress))
     app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION, on_video))
     app.add_handler(CallbackQueryHandler(on_dl_choice, pattern=r"^dl[vqaix]\|"))
+    app.add_handler(CallbackQueryHandler(on_friend_send, pattern=r"^fsend\|"))
     app.add_handler(CallbackQueryHandler(on_mp3, pattern=r"^mp3:"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, _voice_progress))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
@@ -9985,12 +10018,16 @@ def _devreq_pg():
             " user_tag TEXT NOT NULL, text_raw TEXT NOT NULL,"
             " count INTEGER NOT NULL DEFAULT 1, msg_id TEXT,"
             " status TEXT NOT NULL DEFAULT 'new', note TEXT)")
+        conn.commit()
         for column in ("msg_id TEXT", "status TEXT NOT NULL DEFAULT 'new'", "note TEXT"):
             try:
-                cur.execute("ALTER TABLE sanad_dev_requests ADD COLUMN " + column)
+                cur.execute("ALTER TABLE sanad_dev_requests ADD COLUMN IF NOT EXISTS " + column)
+                conn.commit()
             except Exception:  # noqa: BLE001
-                pass
-    conn.commit()
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
     _DEVREQ_PG_READY = True
     return conn
 
@@ -10165,6 +10202,192 @@ async def forward_request(bot, user, request_text: str) -> str:
     except Exception as exc:  # noqa: BLE001
         log.info("SANAD_FORWARD failed id=%s %s", req_id, type(exc).__name__)
     return FORWARD_REPLY
+
+
+# --------------------------------------------------- المكالمات والفنادق (بدائل مجانية)
+
+FRIEND_HINTS = ("ابعت لصاحبي", "ابعت لصاحبى", "ابعتله", "ابعتلها", "ابعت ليها", "ابعت ليه",
+                "قول لصاحبي", "بلغ صاحبي", "ابعت رسالة لصاحبي", "ابعت ل")
+FRIEND_SYSTEM = """انت «سند». المستخدم عايز يبعت رسالة لحد.
+اكتب الرسالة جاهزة (٣ سطور بالكتير) بالعامية المصرية، من غير أي مقدمة أو شرح أو تعليق.
+لو التفاصيل قليلة، اكتب رسالة قصيرة عامة تنفع."""
+_friend_drafts: dict = {}
+_friend_watch: dict = {}
+
+
+def _friend_wanted(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return any(h in low for h in FRIEND_HINTS)
+
+
+def _friend_link(body: str) -> str:
+    """لينك مشاركة تيليجرام: المستخدم هو اللي يدوس ويبعت — مفيش إرسال تلقائي."""
+    return "https://t.me/share/url?url=&text=" + urllib.parse.quote((body or "")[:900])
+
+
+def _user_by_username(username: str) -> int | None:
+    if not username:
+        return None
+    try:
+        with _lock:
+            db = _db()
+            row = db.execute("SELECT user_id FROM users WHERE lower(username) = ?",
+                             (username.strip().lstrip("@").lower(),)).fetchone()
+        return int(row["user_id"]) if row else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _friend_help(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """رسالة جاهزة + لينك مشاركة، وإرسال مباشر لو المستلم معروف — بعد ضغطة بس."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    draft = ""
+    try:
+        reply = await chat(settings, FRIEND_SYSTEM, [], text[:500], max_tokens=220)
+        draft = _plain(reply.text).strip()
+    except Exception as exc:  # noqa: BLE001
+        log.info("friend draft failed: %s", type(exc).__name__)
+    if not draft:
+        draft = "هتأخر عليك شوية، هكلمك أول ما أقدر."
+    lines = ["الرسالة جاهزة:", draft, "", "انسخها من هنا 👆", "أو ابعتها على تيليجرام من اللينك:",
+             _friend_link(draft)]
+    target = re.search(r"@([A-Za-z][A-Za-z0-9_]{3,})", text or "")
+    target_id = _user_by_username(target.group(1)) if target else None
+    buttons = None
+    if target and target_id and target_id != user.id:
+        token = "f%d%d" % (user.id % 100000, int(time.time()) % 100000)
+        _friend_drafts[token] = {"from": user.id, "to": target_id, "text": draft, "at": time.monotonic()}
+        buttons = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "ابعت لـ @%s" % target.group(1), callback_data="fsend|" + token)]])
+        lines.append("أو دوس الزرار وأنا أبعتها له من حسابي.")
+    elif target:
+        lines.append("مش معايا إن @%s كلّم البوت قبل كده، فمش أقدر أبعتله من نفسي. "
+                     "اللينك فوق يفتحلك المشاركة وتبعتها بنفسك." % target.group(1))
+    await _send(message, "\n".join(lines)[:3500], reply_markup=buttons)
+    log.info("SANAD_FRIEND draft_chars=%d target=%s known=%s",
+             len(draft), bool(target), bool(target_id))
+
+
+async def on_friend_send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """زرار «ابعت»: مفيش إرسال لحد غير بعد الضغطة دي، والزرار بيتنفذ مرة واحدة."""
+    query = update.callback_query
+    if query is None:
+        return
+    token = (query.data or "").split("|", 1)[1] if "|" in (query.data or "") else ""
+    row = _friend_drafts.pop(token, None)
+    if not row or time.monotonic() - row.get("at", 0) > 1800:
+        await query.answer("الزرار ده انتهى. اطلب الرسالة تاني.", show_alert=False)
+        return
+    if query.from_user.id != row["from"]:
+        await query.answer("الزرار ده مش ليك.", show_alert=True)
+        return
+    await query.answer()
+    try:
+        await context.bot.send_message(chat_id=row["to"], text=row["text"])
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_FRIEND send_failed=%s", type(exc).__name__)
+        await query.edit_message_text("مقدرتش أبعتها له. يمكن قافل الرسايل من البوتات.")
+        return
+    _friend_watch[row["to"]] = {"from": row["from"], "at": time.monotonic()}
+    log.info("SANAD_FRIEND sent to_known=True chars=%d", len(row["text"]))
+    await query.edit_message_text("اتبعتت ✅")
+
+
+CALL_HINTS = ("اتصل بيا", "اتصل بي", "كلمني تليفون", "كلمنى تليفون", "كلمني على التليفون",
+              "اعمل مكالمة", "مكالمة صوتية", "رن عليّ", "رن عليا")
+CALL_REPLY = "مش بقدر أتصل بالتليفون. تحب أكتبلك الرسالة اللي تقولها له؟"
+CALL_DRAFT_SYSTEM = """انت «سند». المستخدم طلب منك تكتب رسالة يبعتها لصاحبه.
+اكتب رسالة قصيرة جاهزة (٣ سطور بالكتير) بالعامية المصرية، هو يبعتها زي ما هي.
+ممنوع أي مقدمة أو شرح أو تعليق، اكتب نص الرسالة بس."""
+CALL_PENDING_S: dict = {}
+CALL_PENDING_TTL = 900
+_YES_WORDS = ("ايوه", "أيوه", "ايوة", "أيوة", "اه", "أه", "تمام", "ماشي", "اكتب", "اكتبلي",
+              "لو سمحت", "يلا", "اكيد", "أكيد", "yes", "ok")
+
+HOTEL_HINTS = ("احجز فندق", "احجزلي فندق", "احجز ليا فندق", "احجزلى فندق", "حجز فندق",
+               "فندق في", "فندق فى", "أوتيل", "اوتيل", "احجز غرفة")
+HOTEL_DOMAINS = ("booking.com", "agoda", "hotels.com", "expedia", "trip.com", "airbnb",
+                 "trivago", "hotelscombined", "wego", "almosafer", "flyin")
+EGY_CITIES = ("الاسكندرية", "الإسكندرية", "اسكندرية", "القاهرة", "الجيزة", "شرم الشيخ", "الغردقة",
+              "أسوان", "اسوان", "الأقصر", "الاقصر", "المنصورة", "طنطا", "بورسعيد", "الإسماعيلية",
+              "الاسماعيلية", "الساحل", "مرسى مطروح", "دهب", "العين السخنة", "دبي", "الرياض",
+              "جدة", "مكة", "المدينة", "الدوحة", "الكويت", "عمان", "بيروت", "اسطنبول", "إسطنبول")
+_PRICE_RE = re.compile(
+    r"(\d[\d,\.]*)\s*(?:جنيه|ج\.م|EGP|egp|\$|USD|usd|€|EUR|eur|ريال|SAR|sar|درهم|AED|aed)")
+
+
+def _is_yes(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return any(low == w or low.startswith(w + " ") or low.startswith(w) for w in _YES_WORDS)
+
+
+def _call_wanted(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return any(h in low for h in CALL_HINTS)
+
+
+def _hotel_wanted(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return any(h in low for h in HOTEL_HINTS)
+
+
+def _hotel_city(text: str) -> str:
+    for city in EGY_CITIES:
+        if city in (text or ""):
+            return city
+    return ""
+
+
+def _price_from(snippet: str) -> str:
+    """السعر بس لو مكتوب فعلًا في نتيجة البحث — ممنوع اختراع أسعار."""
+    m = _PRICE_RE.search(snippet or "")
+    return m.group(0).strip() if m else ""
+
+
+async def _hotel_help(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """مش بنحجز ومش بندفع: بس بحث حقيقي + ٣ لينكات حجز رسمية."""
+    message = update.effective_message
+    await _send(message, await _hotel_text(_settings(context), text))
+
+
+async def _hotel_text(settings, text: str) -> str:
+    city = _hotel_city(text)
+    query = ("فنادق %s أسعار حجز بكرة" % city) if city else "فنادق أسعار حجز"
+    results = []
+    try:
+        results = await web_search(settings, query)
+    except Exception as exc:  # noqa: BLE001
+        log.info("hotel search failed: %s", type(exc).__name__)
+    picks, seen = [], set()
+    for r in results:
+        host = urlparse(r.url).netloc.replace("www.", "")
+        if any(d in host for d in HOTEL_DOMAINS) and r.url not in seen:
+            seen.add(r.url)
+            picks.append(r)
+        if len(picks) >= 3:
+            break
+    if not picks:
+        for r in results[:6]:
+            if r.url not in seen:
+                seen.add(r.url)
+                picks.append(r)
+            if len(picks) >= 3:
+                break
+    lines = ["مش بقدر أحجز وأدفع، دي اللينكات تحجز منها في دقيقة:"]
+    if not picks:
+        lines = ["مش بقدر أحجز وأدفع. افتح Booking أو Agoda واكتب «فنادق %s» وهتلاقي المتاح بكرة."
+                 % (city or "المدينة")]
+    for i, r in enumerate(picks, 1):
+        price = _price_from(r.snippet)
+        row = "%d) %s" % (i, (r.title or "")[:80])
+        if price:
+            row += " — %s" % price
+        lines.append(row)
+        lines.append(r.url)
+    log.info("SANAD_HOTEL city=%s picks=%d", city, len(picks))
+    return "\n".join(lines)[:3500]
 
 
 DEVREQ_STATUS = {"new": "جديد", "done": "اتعمل", "rejected": "مرفوض"}
@@ -10674,10 +10897,10 @@ async def _site_probe(url: str) -> tuple[int, bytes]:
     return 200, out.encode("utf-8")
 
 
-async def _convo_probe(questions: list[str]) -> tuple[int, bytes]:
+async def _convo_probe(questions: list[str], system_override: str | None = None) -> tuple[int, bytes]:
     """محادثة متتابعة: كل سؤال بعد الرد اللي قبله، بنفس ترتيب _answer."""
     settings = load()
-    system = chat_system()
+    system = system_override or chat_system()
     turns: list[tuple[str, str]] = []
     out: list[str] = []
     for i, question in enumerate(questions, 1):
@@ -10851,7 +11074,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 status, body = 400, b"q required"
             else:
                 try:
-                    status, body = asyncio.run(_convo_probe(qs[:10]))
+                    sys_override = CALL_DRAFT_SYSTEM if (params.get("sys") or [""])[0] == "draft" else None
+                    status, body = asyncio.run(_convo_probe(qs[:10], sys_override))
                 except Exception as exc:  # noqa: BLE001
                     status, body = 200, ("error=%s" % type(exc).__name__).encode("utf-8")
             self.send_response(status)
@@ -11299,6 +11523,46 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body_out)))
             self.end_headers()
             self.wfile.write(body_out)
+            return
+
+        if path.rstrip("/") == "/route":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            texts = [t for t in (params.get("text") or []) if t.strip()][:4]
+            group = (params.get("group") or ["0"])[0] == "1"
+            chat_type = "group" if group else "private"
+            out = ["chat=%s" % chat_type]
+            for text in texts:
+                out.append("Q: " + text)
+                out.append("friend=%s call=%s hotel=%s forward=%s" % (
+                    _friend_wanted(text), _call_wanted(text), _hotel_wanted(text), forward_wanted(text)))
+                if chat_type != "private":
+                    out.append("A: [جروب — مفيش تحويل ولا بدائل]")
+                    continue
+                if _call_wanted(text):
+                    out.append("A: " + CALL_REPLY)
+                elif _hotel_wanted(text):
+                    try:
+                        out.append("A: " + asyncio.run(_hotel_text(load(), text)))
+                    except Exception as exc:  # noqa: BLE001
+                        out.append("A: error=%s" % type(exc).__name__)
+                elif forward_wanted(text):
+                    out.append("A: " + FORWARD_REPLY)
+                else:
+                    out.append("A: [مش من الحالات دي — بيروح للموديل]")
+            body = "\n".join(out).encode("utf-8")
+            logging.getLogger("sanad.probe").info("SANAD_ROUTEPROBE bytes=%d", len(body))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if path.rstrip("/") == "/devreqs":
