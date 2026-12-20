@@ -68,7 +68,9 @@ try:
 except RuntimeError as exc:
     assert "DATABASE_URL" in str(exc)
 
+# غياب المكتبة بيتمثّل صريح (None في sys.modules) بدل الاعتماد على إنها مش متسطبة
 saved = sys.modules.pop("psycopg")
+sys.modules["psycopg"] = None
 try:
     try:
         PostgresPrefs("postgresql://u:p@h/d")
@@ -76,6 +78,9 @@ try:
     except RuntimeError as exc:
         assert "psycopg is not installed" in str(exc)
 finally:
-    sys.modules["psycopg"] = saved
+    if saved is None:
+        sys.modules.pop("psycopg", None)
+    else:
+        sys.modules["psycopg"] = saved
 
 print("PASS: postgres prefs store keeps state across instances, clears on delete, fails loudly without dsn or driver")

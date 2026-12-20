@@ -22,6 +22,7 @@ import random
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -36,6 +37,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
+
+import ipaddress
 
 import httpx
 from bs4 import BeautifulSoup
@@ -269,6 +272,8 @@ def load() -> Settings:
         max_users=_int("MAX_USERS", 150),
         cooldown_seconds=_int("COOLDOWN_SECONDS", 2),
         max_input_chars=_int("MAX_INPUT_CHARS", 4000),
+        # ١٤ ميجا هي سقف الحمولة اللي بتتبعت للموديل كـinline data؛
+        # الفحصين (المرفق والحمولة) بيستخدموا نفس الرقم عشان الرسالة تبقى واحدة.
         max_file_mb=_int("MAX_FILE_MB", 18),
         max_voice_seconds=max(1, min(60, _int("MAX_VOICE_SECONDS", 60))),
         enable_search=_bool("ENABLE_SEARCH", True),
@@ -1281,16 +1286,22 @@ def _pg_connect():
     return psycopg.connect(_pg_dsn(), connect_timeout=10)
 
 
-def owner_id() -> int | None:
-    """رقم مالك البوت من متغير البيئة بس — مفيش أي رقم تيليجرام مكتوب في الكود."""
+def owner_id(warn: bool = True) -> int | None:
+    """رقم مالك البوت من متغير البيئة بس — مفيش أي رقم تيليجرام مكتوب في الكود.
+
+    warn=False في المسارات اللي بتتنادى كل رسالة (زي فحص الدور) عشان اللوج
+    ما يتزحمش لو المالك مش متظبط.
+    """
     raw = (os.getenv("OWNER_ID") or os.getenv("SANAD_OWNER_ID") or "").strip()
     if not raw:
-        log.warning("SANAD_OWNER unset — مفيش OWNER_ID في البيئة")
+        if warn:
+            log.warning("SANAD_OWNER unset — مفيش OWNER_ID في البيئة")
         return None
     try:
         return int(raw)
     except ValueError:
-        log.warning("SANAD_OWNER invalid — OWNER_ID مش رقم")
+        if warn:
+            log.warning("SANAD_OWNER invalid — OWNER_ID مش رقم")
         return None
 
 
@@ -1939,7 +1950,13 @@ def _invite_refusal(reason: str) -> str:
 
 
 def _owner_ids(settings: Settings) -> tuple[int, ...]:
+    """كل الأرقام المعتبرة مالك. المصدر الوحيد للحقيقة هو البيئة: ADMIN_IDS و/أو
+    OWNER_ID/SANAD_OWNER_ID. نفس الدالة اللي بتقرا مالك الإشعارات (owner_id) لازم
+    تتقرا هنا كمان، وإلا المالك يبقى عضو عادي في الدعوات والأوامر."""
     ids = set(int(x) for x in settings.admin_ids)
+    main_owner = owner_id(warn=False)
+    if main_owner is not None:
+        ids.add(int(main_owner))
     pilot = _pilot_owner_id()
     if pilot:
         ids.add(pilot)
@@ -2810,11 +2827,15 @@ def guess_mime(file_name: str | None, fallback: str = "application/octet-stream"
     return mapping.get(ext, fallback)
 
 
+IMAGE_DOC_MIME = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
+
+
 def is_supported_document(mime: str, file_name: str | None) -> bool:
-    if mime in ALLOWED_DOC_MIME:
+    """ملفات المستندات + الصور المبعوتة كملف (مش كصورة مضغوطة)."""
+    if mime in ALLOWED_DOC_MIME or mime in IMAGE_DOC_MIME:
         return True
     guessed = guess_mime(file_name)
-    return guessed in ALLOWED_DOC_MIME
+    return guessed in ALLOWED_DOC_MIME or guessed in IMAGE_DOC_MIME
 
 
 def extract_text(html: str) -> tuple[str, str]:
@@ -2835,27 +2856,86 @@ def extract_text(html: str) -> tuple[str, str]:
     return title, re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+MAX_REDIRECTS = 5
+
+
+def _blocked_host_reason(host: str) -> str | None:
+    """سبب رفض الهوست لو داخلي/غير عام، وإلا None.
+
+    البوت بيفتح لينكات المستخدمين من السيرفر نفسه، فلازم نمنع العناوين
+    الداخلية (localhost، شبكة الاستضافة، 169.254.x، عناوين خاصة) عشان اللينك
+    مايبقاش وسيلة لقراءة خدمات داخلية.
+    """
+    host = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not host:
+        return "no host"
+    if host in {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"} \
+            or host.endswith(".localhost") or host.endswith(".local") \
+            or host.endswith(".internal") or host.endswith(".home.arpa"):
+        return "internal host name"
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return "dns failed"
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return "bad address"
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified):
+            return "non-public address"
+    return None
+
+
+def _check_public_url(url: str) -> str:
+    """يتأكد إن اللينك http(s) وعام. بيرمي MediaError لو مش آمن."""
+    parsed = urllib.parse.urlsplit(url or "")
+    if parsed.scheme not in {"http", "https"}:
+        raise MediaError("اللينك لازم يبدأ بـ http أو https.")
+    if _blocked_host_reason(parsed.hostname or ""):
+        raise MediaError("اللينك ده مش مسموح.")
+    return url
+
+
 async def fetch_page(url: str, max_chars: int = 12000, max_bytes: int = 8_000_000) -> Page:
     timeout = httpx.Timeout(30.0, connect=10.0)
     headers = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
+    body = b""
+    ctype = ""
+    final_url = url
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            async with client.stream("GET", url, headers=headers) as resp:
-                if resp.status_code >= 400:
-                    raise MediaError(f"الصفحة ردت بـ {resp.status_code}")
-                ctype = (resp.headers.get("content-type") or "").lower()
-                chunks, total = [], 0
-                async for chunk in resp.aiter_bytes():
-                    chunks.append(chunk)
-                    total += len(chunk)
-                    if total >= max_bytes:
-                        break
-                body = b"".join(chunks)
+        # التحويلات بتتتبع يدوي، وكل خطوة بتتفحص — عشان لينك عام ما يقدرش
+        # يعمل redirect لعنوان داخلي.
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            for _hop in range(MAX_REDIRECTS):
+                await asyncio.to_thread(_check_public_url, final_url)
+                async with client.stream("GET", final_url, headers=headers) as resp:
+                    location = resp.headers.get("location")
+                    if resp.is_redirect and location:
+                        final_url = urllib.parse.urljoin(final_url, location.strip())
+                        continue
+                    if resp.status_code >= 400:
+                        raise MediaError(f"الصفحة ردت بـ {resp.status_code}")
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    chunks, total = [], 0
+                    async for chunk in resp.aiter_bytes():
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if total >= max_bytes:
+                            break
+                    body = b"".join(chunks)
+                    break
+            else:
+                raise MediaError("اللينك بيعمل تحويلات كتير أوي.")
     except httpx.HTTPError as exc:
         raise MediaError(f"مش قادر أفتح اللينك: {exc}") from exc
 
-    if "application/pdf" in ctype or url.lower().endswith(".pdf"):
-        return Page(title=url.rsplit("/", 1)[-1], text="", url=url, pdf=body)
+    if "application/pdf" in ctype or final_url.lower().endswith(".pdf"):
+        return Page(title=final_url.rsplit("/", 1)[-1], text="", url=final_url, pdf=body)
 
     if "text/html" not in ctype and "text/plain" not in ctype and ctype:
         raise MediaError(f"نوع المحتوى مش مدعوم: {ctype.split(';')[0]}")
@@ -2864,7 +2944,7 @@ async def fetch_page(url: str, max_chars: int = 12000, max_bytes: int = 8_000_00
     title, text = extract_text(html)
     if len(text) < 120:
         raise MediaError("الصفحة مفيهاش كلام يتقري (ممكن تكون محتاجة تسجيل دخول).")
-    return Page(title=title or url, text=text[:max_chars], url=url)
+    return Page(title=title or final_url, text=text[:max_chars], url=final_url)
 
 # ======================================================================
 # من py
@@ -3422,7 +3502,8 @@ class _Live:
 
 
 def _is_admin(settings: Settings, user_id: int) -> bool:
-    if int(user_id) in settings.admin_ids:
+    """أدمن = المالك أو صلاحية full. المالك بيتعرّف عليه من البيئة زي باقي الصلاحيات."""
+    if int(user_id) in _owner_ids(settings):
         return True
     return staff_is_admin(int(user_id))
 
@@ -4858,6 +4939,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     if not _is_admin(settings, update.effective_user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب سند أو أدمن.")
         return
     if not context.args or not context.args[0].lstrip("-").isdigit():
         await _send(update.effective_message, "اكتب رقم المستخدم: `/ban 123456789`")
@@ -4870,6 +4952,7 @@ async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     if not _is_admin(settings, update.effective_user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب سند أو أدمن.")
         return
     if not context.args or not context.args[0].lstrip("-").isdigit():
         await _send(update.effective_message, "اكتب رقم المستخدم: `/unban 123456789`")
@@ -4916,17 +4999,58 @@ def _intent(text: str) -> str | None:
     return None
 
 
+def invite_role(settings: Settings, user_id: int) -> str | None:
+    """دور الشخص الحقيقي: "owner" / "admin" / None (مش مسموح له بالدعوات).
+
+    المالك: الأرقام اللي جاية من البيئة بس (ADMIN_IDS / OWNER_ID / SANAD_OWNER_ID).
+    الأدمن: عنده صلاحية invite (أو full) في جدول الـstaff — صلاحياته المعرّفة بس.
+    الاسم أو طريقة الكلام مش دليل على دور، ومفيش أي رقم بيتخمّن من اسم أو تليفون.
+    """
+    owners = _owner_ids(settings)
+    if int(user_id) in owners:
+        return "owner"
+    if staff_can(int(user_id), "invite", owners):
+        return "admin"
+    return None
+
+
+def _invite_quota_line(*, role: str, max_uses: int, admin_quota: int = 0,
+                       admin_live: int = 0) -> str:
+    """سطر واحد بيوصف الدور الحقيقي والحد الحقيقي — من غير ما يخلط أرقام بعض.
+
+    المالك: مفيش حد على عدد دعواته، والرقم الوحيد اللي بيتقال هو سعة اللينك نفسه.
+    الأدمن: حده هو INVITE_ADMIN_QUOTA (٠ = من غير حد)، مش حصة الأعضاء.
+    """
+    if role == "owner":
+        if int(max_uses) > 1:
+            return (f"الدعوة جاهزة، واللينك يصلح لـ{_ar_num(int(max_uses))} استخدامات.\n"
+                    "انت صاحب سند — مفيش حد على عدد دعواتك.")
+        return "الدعوة جاهزة. انت صاحب سند — مفيش حد على عدد دعواتك."
+    if role == "admin":
+        if int(admin_quota) > 0:
+            left = max(0, int(admin_quota) - int(admin_live))
+            return (f"الدعوة جاهزة. عندك {_ar_num(int(admin_live))} من "
+                    f"{_ar_num(int(admin_quota))} دعوة شغالة، فاضل {_ar_num(left)}.")
+        return "الدعوة جاهزة. انت أدمن مسموح له بالدعوات — مفيش حد على عدد دعواتك."
+    left = INVITE_MEMBER_QUOTA if admin_live is None else max(0, int(admin_live))
+    return (f"الدعوة جاهزة. استخدمت {_ar_num(INVITE_MEMBER_QUOTA - left)}"
+            f" من {_ar_num(INVITE_MEMBER_QUOTA)}، فاضل {_ar_num(left)}.")
+
+
 async def _invite_reply(update: Update, context: ContextTypes.DEFAULT_TYPE,
                         max_uses: int = 1) -> None:
-    """بينشئ دعوة ويبعت اللينك، ومعاه سطر الحصة: استخدمت كام وفاضل كام."""
+    """بينشئ دعوة ويبعت اللينك، ومعاه سطر بيوصف الدور والحد الحقيقي."""
     settings = _settings(context)
     user = update.effective_user
     message = update.effective_message
-    owners = _owner_ids(settings)
-    is_owner = user.id in owners
-    if not is_owner and not staff_can(user.id, "invite", owners):
+    role = invite_role(settings, user.id)
+    if role is None:
         await _send(message, "الأمر ده لصاحب سند أو لأدمن مسموح له بالدعوات.")
         return
+    is_owner = role == "owner"
+    admin_live = 0
+    if not is_owner:
+        admin_live = _invite_live_count(_db(), _invite_stamp(), user.id)
     try:
         made = invite_create(created_by=user.id, is_owner=is_owner, max_uses=max_uses,
                              ttl_hours=settings.invite_ttl_hours,
@@ -4944,20 +5068,12 @@ async def _invite_reply(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await _send(message, reason)
         return
     link = f"https://t.me/{settings.bot_username}?start={invite_normalize(made['code'])}"
-    # رسالة واحدة جاهزة للنسخ: المقدمة وبعدها اللينك في سطر لوحده، من غير كود ولا شرح
-    if is_owner:
-        cap = int(made.get("max_uses") or 1)
-        if cap > 1:
-            quota = (f"الدعوة جاهزة. استخدمت {_ar_num(0)} من {_ar_num(cap)}،"
-                     f" فاضل {_ar_num(cap)}.")
-        else:
-            quota = "الدعوة جاهزة. انت صاحب سند، من غير حد للحصة."
-    else:
-        left = member_links_left(user.id)
-        quota = (f"الدعوة جاهزة. استخدمت {_ar_num(INVITE_MEMBER_QUOTA - left)}"
-                 f" من {_ar_num(INVITE_MEMBER_QUOTA)}، فاضل {_ar_num(left)}.")
-    await _send(message, f"{INVITE_PROMO.format(link=link)}\n\n{quota}")
-    log.info("SANAD_INVITE issued id=%s by=%s", made.get("invite_id"), uid_tag(user.id))
+    line = _invite_quota_line(role=role, max_uses=int(made.get("max_uses") or 1),
+                              admin_quota=settings.invite_quota,
+                              admin_live=(admin_live + 1) if not is_owner else 0)
+    await _send(message, f"{INVITE_PROMO.format(link=link)}\n\n{line}")
+    log.info("SANAD_INVITE issued id=%s by=%s role=%s", made.get("invite_id"),
+             uid_tag(user.id), role)
 
 
 async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5319,9 +5435,18 @@ def _dl_fail_text(reason: str, url: str) -> str:
     return "المنصة رفضت التنزيل من سيرفر البوت. جرّب لينك تاني."
 
 
+def _media_cleanup(tmpdir: str) -> None:
+    """يمسح مجلد تنزيل مؤقت من غير ما يوقف أي حاجة لو الملف اتمسح قبله."""
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None = None,
                        client_hint: str = "") -> tuple[str, str] | tuple[None, str]:
-    """بينزّل فيديو أو صوت واحد بس. بيرجّع (مسار، عنوان) أو (None، سبب)."""
+    """بينزّل فيديو أو صوت واحد بس. بيرجّع (مسار، عنوان) أو (None، سبب).
+
+    الملف الناجح بيتنقل لمسار مستقل والمجلد المؤقت بيتمسح، والفشل/التايم أوت
+    بيمسحوا المجلد ويقفلوا العملية — عشان التنزيلات الفاشلة ما تتراكمش في /tmp.
+    """
     tmpdir = tempfile.mkdtemp(prefix="sanad-dl-")
     if audio:
         fmt = "bestaudio/best"
@@ -5351,6 +5476,11 @@ async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None 
         out, err = await asyncio.wait_for(proc.communicate(), timeout=VIDEO_TIMEOUT)
     except asyncio.TimeoutError:
         log.info("SANAD_VIDEO timeout")
+        try:
+            proc.kill()
+        except (ProcessLookupError, AttributeError):
+            pass
+        _media_cleanup(tmpdir)
         return None, "timeout"
     text = (out or b"").decode("utf-8", "ignore").strip().splitlines()
     errtext = (err or b"").decode("utf-8", "ignore").lower()
@@ -5371,9 +5501,11 @@ async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None 
         lastline = errtext.strip().splitlines()[-1] if errtext.strip() else ""
         log.info("SANAD_VIDEO failed code=%s reason=%s err=%s", proc.returncode, reason,
                  re.sub(r"https?://\S+", "-", lastline)[:140])
+        _media_cleanup(tmpdir)
         return None, reason
     if len(text) < 2:
         log.info("SANAD_VIDEO no output")
+        _media_cleanup(tmpdir)
         return None, "no_output"
     path = text[0].strip()
     title = text[1].strip() if len(text) > 1 else ""
@@ -5381,12 +5513,22 @@ async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None 
         found = [str(p) for p in Path(tmpdir).glob("*") if p.is_file()]
         if not found:
             log.info("SANAD_VIDEO missing")
+            _media_cleanup(tmpdir)
             return None, "no_output"
         path = found[0]
     if os.path.getsize(path) > VIDEO_MAX_BYTES:
         log.info("SANAD_VIDEO too big bytes=%d", os.path.getsize(path))
+        _media_cleanup(tmpdir)
         return None, "too_big"
-    return path, title
+    # الملف لوحده في مكان مستقل، والباقي (صور/صوت وسيط) بيتشال مع المجلد
+    try:
+        fd, moved = tempfile.mkstemp(prefix="sanad-media-", suffix=os.path.splitext(path)[1])
+        os.close(fd)
+        shutil.move(path, moved)
+    except OSError:
+        return path, title
+    _media_cleanup(tmpdir)
+    return moved, title
 
 
 async def _dl_send_video(message, url: str, want_q: int | None) -> None:
@@ -6643,7 +6785,7 @@ async def cmd_persona(update, context):
     user, msg = update.effective_user, update.effective_message
     raw = " ".join(context.args or []).strip()
     if raw in {"reset", "امسح", "الافتراضي"}:
-        set_persona_custom(user.id, "")
+        await asyncio.to_thread(set_persona_custom, user.id, "")
         await _send(msg, "مسحت أسلوبك الخاص، ورجعت للأسلوب العادي.")
     elif not raw:
         current = get_persona_custom(user.id)
@@ -6654,7 +6796,7 @@ async def cmd_persona(update, context):
                              "/persona اتكلم معايا بجدية ومختصر، ونادِني يا مصطفى.\n"
                              "تمسحه بـ /persona reset.")
     else:
-        set_persona_custom(user.id, raw)
+        await asyncio.to_thread(set_persona_custom, user.id, raw)
         await _send(msg, "تمام، هتكلم معاك بالأسلوب ده: «%s»" % " ".join(raw.split())[:200])
     bump(user.id, "msgs")
 
@@ -6966,7 +7108,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             seconds = None
         if seconds:
             due = int(time.time()) + int(seconds)
-            add_reminder(user.id, "⏰ المؤقت خلص", due)
+            await asyncio.to_thread(add_reminder, user.id, "⏰ المؤقت خلص", due)
             minutes = seconds // 60
             await _send(message, f"تمام، هفكّرك بعد {minutes} دقيقة." if minutes >= 1
                         else f"تمام، هفكّرك بعد {seconds} ثانية.")
@@ -7715,6 +7857,151 @@ async def _draw_image(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt
              len(data), width, height, int((time.perf_counter() - started) * 1000))
 
 
+async def _handle_file_payload(update, context, data: bytes, mime: str, name: str,
+                                settings, allow_album: bool = True) -> None:
+    """كل معالجة الملف/الصورة بعد التنزيل — نفس المسار اللي on_file بيمشي فيه.
+
+    allow_album=True: صور الألبوم بتتجمّع الأول (وبعدين تتوزّع على نفس الدالة دي
+    لو مفيش طلب PDF)، وFalse: تنفيذ مباشر من غير تجميع تاني.
+    """
+    message = update.effective_message
+    user = update.effective_user
+
+    # ألبوم صور بطلب PDF: ملف واحد بالترتيب بدل ملف لكل صورة
+    group_id = getattr(message, "media_group_id", None)
+    if (allow_album and group_id and mime.startswith("image/") and _feature_on("files")):
+        await _album_collect(update, context, str(group_id), data,
+                             message.caption or "", user.id, settings)
+        return
+    # استوديو الصور: تعديل محلي قبل أي مسار موديل
+    edit_caption = (message.caption or "").strip()
+    if mime.startswith("image/"):
+        # آخر صورة بتتحفظ قبل أي مسار تاني، عشان «عدّل الصورة» بعدين برسالة نصية تلاقيها
+        await asyncio.to_thread(remember_photo, user.id, mime, data)
+        log.info("SANAD_LASTPHOTO saved u=%s mime=%s bytes=%d", uid_tag(user.id), mime, len(data))
+    if (image_studio is not None and image_studio.available()
+            and mime.startswith("image/") and edit_caption
+            and image_studio.wants_edit(edit_caption) and _feature_on("files")):
+        if await _image_studio(update, context, data, edit_caption):
+            bump(user.id, "files")
+            return
+    if not settings.gemini_api_key:
+        await _send(message, "خدمة شرح الصور والملفات مش جاهزة دلوقتي. لو ينفع، اكتبلي السؤال في رسالة.")
+        return
+    if mime.startswith("image/"):
+        try:
+            data = await asyncio.to_thread(_photo_payload, data)
+            mime = "image/jpeg"
+        except (ValueError, ImportError):
+            await _send(message, "الصورة دي مش واضحة كفاية أو مش قادر أفتحها. ابعت صورة أوضح بصيغة JPG أو PNG.")
+            return
+    caption = (message.caption or "").strip()
+    suffix = Path(name or "").suffix.lower().lstrip(".")
+    # تحويل ملفات محلي: PDF→Word، صورة→PDF (بدون موديل وبدون حصة)
+    if _feature_on("files"):
+        try:
+            if await _convert_tool(update, context, data, name, caption, mime, suffix):
+                return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_CONVERT failed %s", type(exc).__name__)
+    # تحليل بيانات Excel/CSV: إحصاء + رسمة، محليًا
+    if (sheet_tools is not None and sheet_tools.available() and suffix in ("xlsx", "xlsm", "csv")
+            and caption and sheet_tools.wants_analysis(caption) and _feature_on("files")):
+        workdir = Path(tempfile.mkdtemp(prefix="sanad-sheet-"))
+        src = workdir / f"in.{suffix}"
+        src.write_bytes(data)
+        try:
+            text, image, table = await asyncio.to_thread(
+                sheet_tools.analyze, src, suffix, name)
+            await _send(message, text)
+            if image:
+                await message.reply_photo(photo=io.BytesIO(image), caption="الرسم البياني 📊")
+            log.info("SANAD_SHEET rows=%d cols=%d chart=%d",
+                     table["rows"], len(table["columns"]), len(image or b""))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_SHEET failed err=%s", type(exc).__name__)
+            await _send(message, "حصلت مشكلة وأنا بحلل الملف. جرّب ملف أصغر.")
+        finally:
+            try:
+                for path in workdir.glob("*"):
+                    path.unlink(missing_ok=True)
+                workdir.rmdir()
+            except OSError:
+                pass
+        bump(user.id, "files")
+        return
+
+    # أدوات الملفات المحلية: PDF و Word و Excel و PowerPoint — بدون موديل وبدون حصة
+    office_text = ""
+    if _feature_on("files"):
+        if pdf_tools is not None and mime == "application/pdf" and caption:
+            if await _pdf_tool(update, context, data, name, caption):
+                return
+        if office_tools is not None and suffix in office_tools.OFFICE_EXT:
+            handled, office_text = await _office_tool(
+                update, context, data, name, caption, suffix)
+            if handled:
+                return
+    bump(user.id, "files")
+
+    if mime.startswith("image/"):
+        if caption and (wants_study_pack(caption) or wants_study(caption)
+                        or school_route(caption) is not None
+                        or any(h in caption for h in ("كروت", "امتحان", "امتحني", "اختبرني"))):
+            await _answer(
+                update, context, PAGE_PACK_SYSTEM,
+                "دي صورة صفحة من كتاب أو مذكرة. طلّع النص والملخص والكروت والامتحان زي ما اتفقنا."
+                + ("\nالطالب كتب معاها: " + caption if caption else ""),
+                attachments=[Attachment(mime, data)],
+                max_tokens=2200, remember="(صفحة كتاب: حزمة مذاكرة)", mode="photo",
+            )
+            log.info("SANAD_PAGE_PACK chars_caption=%d", len(caption))
+            return
+        wants_summary = any(h in caption for h in ("لخص", "تلخيص", "ملخص", "لخّص"))
+        if wants_ocr(caption):
+            await _answer(
+                update, context, OCR_SYSTEM,
+                "استخرج كل النص اللي في الصورة دي زي ما هو. وبعد النص، لو فيه مسألة أو معادلة "
+                "أو جدول، حلها أو لخّصها في سطرين تحت عنوان «الخلاصة:». لو مفيش، متضيفش أي حاجة.",
+                attachments=[Attachment(mime, data)],
+                max_tokens=1600, remember="(استخراج نص من صورة)", mode="photo",
+            )
+            log.info("SANAD_OCR chars_caption=%d", len(caption))
+            return
+        if wants_summary:
+            system = summary_system()
+            prompt = "لخّص اللي في الصورة دي بالعامية المصرية في نقاط قصيرة."
+        else:
+            system = explain_system()
+            prompt = (
+                "دي صورة صفحة من كتاب أو مذكرة. اشرحها زي ما اتفقنا: "
+                "الصفحة عن إيه، وبعدين الشرح المبسط، ولو فيها مسألة حلها خطوة بخطوة."
+            )
+        if caption:
+            prompt += f"\nالمستخدم كتب معاها: {caption}"
+        await _answer(
+            update, context, system, prompt,
+            attachments=[Attachment(mime, data)],
+            max_tokens=1500, remember="(صورة من كتاب)", mode="photo",
+        )
+        return
+
+    prompt = (
+        f"المستخدم باعتلك ملف اسمه: {name}\n"
+        "لخّصهولي بالعامية المصرية، ولو فيه أرقام أو تواريخ مهمة اذكرها."
+    )
+    if caption:
+        prompt += f"\nوكتب معاه: {caption}"
+    if office_text:
+        # Word/Excel/PowerPoint: النص المستخرج هو اللي بيروح للموديل، مش الملف نفسه
+        prompt += f"\n\nمحتوى الملف:\n{office_text}"
+    await _answer(
+        update, context, summary_system(), prompt,
+        attachments=[] if office_text else [Attachment(mime, data)],
+        max_tokens=1500, remember=f"(ملف) {name}", mode="file",
+    )
+
+
 async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     message = update.effective_message
@@ -7769,136 +8056,11 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await _send(message, "مش قادر أنزّل الملف. جرب تبعته تاني 🙏")
             return
 
-        if not data or len(data) > 14_000_000:
-            await _send(message, "الملف فاضي أو أكبر من الحد اللي أقدر أبعته للشرح. جرّب نسخة أصغر.")
+        if not data or len(data) > settings.max_file_mb * 1024 * 1024:
+            await _send(message, f"الملف فاضي أو أكبر من {settings.max_file_mb} ميجا (حد الشرح). جرّب نسخة أصغر.")
             return
-        # استوديو الصور: تعديل محلي قبل أي مسار موديل
-        edit_caption = (message.caption or "").strip()
-        if mime.startswith("image/"):
-            # آخر صورة بتتحفظ قبل أي مسار تاني، عشان «عدّل الصورة» بعدين برسالة نصية تلاقيها
-            await asyncio.to_thread(remember_photo, user.id, mime, data)
-            log.info("SANAD_LASTPHOTO saved u=%s mime=%s bytes=%d", uid_tag(user.id), mime, len(data))
-        if (image_studio is not None and image_studio.available()
-                and mime.startswith("image/") and edit_caption
-                and image_studio.wants_edit(edit_caption) and _feature_on("files")):
-            if await _image_studio(update, context, data, edit_caption):
-                bump(user.id, "files")
-                return
-        if not settings.gemini_api_key:
-            await _send(message, "خدمة شرح الصور والملفات مش جاهزة دلوقتي. لو ينفع، اكتبلي السؤال في رسالة.")
-            return
-        if mime.startswith("image/"):
-            try:
-                data = await asyncio.to_thread(_photo_payload, data)
-                mime = "image/jpeg"
-            except (ValueError, ImportError):
-                await _send(message, "الصورة دي مش واضحة كفاية أو مش قادر أفتحها. ابعت صورة أوضح بصيغة JPG أو PNG.")
-                return
-        caption = (message.caption or "").strip()
-        suffix = Path(name or "").suffix.lower().lstrip(".")
-        # تحويل ملفات محلي: PDF→Word، صورة→PDF (بدون موديل وبدون حصة)
-        if _feature_on("files"):
-            try:
-                if await _convert_tool(update, context, data, name, caption, mime, suffix):
-                    return
-            except Exception as exc:  # noqa: BLE001
-                log.warning("SANAD_CONVERT failed %s", type(exc).__name__)
-        # تحليل بيانات Excel/CSV: إحصاء + رسمة، محليًا
-        if (sheet_tools is not None and sheet_tools.available() and suffix in ("xlsx", "xlsm", "csv")
-                and caption and sheet_tools.wants_analysis(caption) and _feature_on("files")):
-            workdir = Path(tempfile.mkdtemp(prefix="sanad-sheet-"))
-            src = workdir / f"in.{suffix}"
-            src.write_bytes(data)
-            try:
-                text, image, table = await asyncio.to_thread(
-                    sheet_tools.analyze, src, suffix, name)
-                await _send(message, text)
-                if image:
-                    await message.reply_photo(photo=io.BytesIO(image), caption="الرسم البياني 📊")
-                log.info("SANAD_SHEET rows=%d cols=%d chart=%d",
-                         table["rows"], len(table["columns"]), len(image or b""))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("SANAD_SHEET failed err=%s", type(exc).__name__)
-                await _send(message, "حصلت مشكلة وأنا بحلل الملف. جرّب ملف أصغر.")
-            finally:
-                try:
-                    for path in workdir.glob("*"):
-                        path.unlink(missing_ok=True)
-                    workdir.rmdir()
-                except OSError:
-                    pass
-            bump(user.id, "files")
-            return
-
-        # أدوات الملفات المحلية: PDF و Word و Excel و PowerPoint — بدون موديل وبدون حصة
-        office_text = ""
-        if _feature_on("files"):
-            if pdf_tools is not None and mime == "application/pdf" and caption:
-                if await _pdf_tool(update, context, data, name, caption):
-                    return
-            if office_tools is not None and suffix in office_tools.OFFICE_EXT:
-                handled, office_text = await _office_tool(
-                    update, context, data, name, caption, suffix)
-                if handled:
-                    return
-        bump(user.id, "files")
-
-        if mime.startswith("image/"):
-            if caption and (wants_study_pack(caption) or wants_study(caption)
-                            or school_route(caption) is not None
-                            or any(h in caption for h in ("كروت", "امتحان", "امتحني", "اختبرني"))):
-                await _answer(
-                    update, context, PAGE_PACK_SYSTEM,
-                    "دي صورة صفحة من كتاب أو مذكرة. طلّع النص والملخص والكروت والامتحان زي ما اتفقنا."
-                    + ("\nالطالب كتب معاها: " + caption if caption else ""),
-                    attachments=[Attachment(mime, data)],
-                    max_tokens=2200, remember="(صفحة كتاب: حزمة مذاكرة)", mode="photo",
-                )
-                log.info("SANAD_PAGE_PACK chars_caption=%d", len(caption))
-                return
-            wants_summary = any(h in caption for h in ("لخص", "تلخيص", "ملخص", "لخّص"))
-            if wants_ocr(caption):
-                await _answer(
-                    update, context, OCR_SYSTEM,
-                    "استخرج كل النص اللي في الصورة دي زي ما هو. وبعد النص، لو فيه مسألة أو معادلة "
-                    "أو جدول، حلها أو لخّصها في سطرين تحت عنوان «الخلاصة:». لو مفيش، متضيفش أي حاجة.",
-                    attachments=[Attachment(mime, data)],
-                    max_tokens=1600, remember="(استخراج نص من صورة)", mode="photo",
-                )
-                log.info("SANAD_OCR chars_caption=%d", len(caption))
-                return
-            if wants_summary:
-                system = summary_system()
-                prompt = "لخّص اللي في الصورة دي بالعامية المصرية في نقاط قصيرة."
-            else:
-                system = explain_system()
-                prompt = (
-                    "دي صورة صفحة من كتاب أو مذكرة. اشرحها زي ما اتفقنا: "
-                    "الصفحة عن إيه، وبعدين الشرح المبسط، ولو فيها مسألة حلها خطوة بخطوة."
-                )
-            if caption:
-                prompt += f"\nالمستخدم كتب معاها: {caption}"
-            await _answer(
-                update, context, system, prompt,
-                attachments=[Attachment(mime, data)],
-                max_tokens=1500, remember="(صورة من كتاب)", mode="photo",
-            )
-            return
-
-        prompt = (
-            f"المستخدم باعتلك ملف اسمه: {name}\n"
-            "لخّصهولي بالعامية المصرية، ولو فيه أرقام أو تواريخ مهمة اذكرها."
-        )
-        if caption:
-            prompt += f"\nوكتب معاه: {caption}"
-        if office_text:
-            # Word/Excel/PowerPoint: النص المستخرج هو اللي بيروح للموديل، مش الملف نفسه
-            prompt += f"\n\nمحتوى الملف:\n{office_text}"
-        await _answer(
-            update, context, summary_system(), prompt,
-            attachments=[] if office_text else [Attachment(mime, data)],
-            max_tokens=1500, remember=f"(ملف) {name}", mode="file",
-        )
+        await _handle_file_payload(update, context, data, mime, name, settings)
+        return
 
 
 # ------------------------------------------------------------------ فيديو → MP3
@@ -8845,7 +9007,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         mime = (getattr(voice, "mime_type", None) or "audio/ogg").split(";",1)[0].strip().lower()
         if data.startswith(b"OggS"):
             mime = "audio/ogg"
-        if not data or len(data) > 14_000_000 or mime not in {"audio/ogg", "audio/opus", "audio/wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/flac", "audio/webm", "audio/aac"}:
+        if not data or len(data) > settings.max_file_mb * 1024 * 1024 or mime not in {"audio/ogg", "audio/opus", "audio/wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/flac", "audio/webm", "audio/aac"}:
             await _send(message, "مش قادر أقرأ التسجيل بالشكل ده. ابعت فويس من تيليجرام أو ملف صوت MP3 أو WAV صغير.")
             return
         if mime == "audio/mp4":
@@ -8908,8 +9070,17 @@ def _remind_pg() -> bool:
         return False
 
 
+REMIND_MAX_PENDING_PG = 200
+_remind_pending_mirror: dict[int, tuple[int, str, int, str]] = {}
+_remind_pending_drop: set[int] = set()
+
+
 def _remind_mirror(rid: int, user_id: int, text: str, due_epoch: int, created_at: str) -> None:
+    """بيكتب التذكير في Postgres. لو الكتابة فشلت، بيفضل في طابور إعادة محاولة."""
+    if not _pg_dsn():
+        return
     if not _remind_pg():
+        _remind_queue_mirror(rid, user_id, text, due_epoch, created_at)
         return
     try:
         with _pg_connect() as conn:
@@ -8920,10 +9091,26 @@ def _remind_mirror(rid: int, user_id: int, text: str, due_epoch: int, created_at
             conn.commit()
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_REMIND mirror failed: %s", type(exc).__name__)
+        _remind_queue_mirror(rid, user_id, text, due_epoch, created_at)
+    else:
+        _remind_pending_mirror.pop(rid, None)
+
+
+def _remind_queue_mirror(rid: int, user_id: int, text: str, due_epoch: int, created_at: str) -> None:
+    if rid in _remind_pending_mirror:
+        return
+    if len(_remind_pending_mirror) >= REMIND_MAX_PENDING_PG:
+        oldest = next(iter(_remind_pending_mirror))
+        _remind_pending_mirror.pop(oldest, None)
+        log.warning("SANAD_REMIND mirror queue full — dropped oldest")
+    _remind_pending_mirror[rid] = (int(user_id), text, int(due_epoch), created_at)
 
 
 def _remind_pg_drop(rid: int) -> None:
+    if not _pg_dsn():
+        return
     if not _remind_pg():
+        _remind_pending_drop.add(int(rid))
         return
     try:
         with _pg_connect() as conn:
@@ -8932,6 +9119,28 @@ def _remind_pg_drop(rid: int) -> None:
             conn.commit()
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_REMIND drop failed: %s", _pg_err(exc))
+        _remind_pending_drop.add(int(rid))
+    else:
+        _remind_pending_drop.discard(int(rid))
+
+
+def _flush_reminder_pg() -> int:
+    """بيعيد محاولة الكتابة/الإغلاق اللي فشلت في Postgres. بيرجع عدد اللي نجح."""
+    done = 0
+    for rid, (uid, text, due, created) in list(_remind_pending_mirror.items()):
+        _remind_mirror(rid, uid, text, due, created)
+        if rid not in _remind_pending_mirror:
+            done += 1
+    for rid in list(_remind_pending_drop):
+        if rid in _remind_pending_mirror:
+            # لازم التذكير يتكتب الأول، وإلا الإغلاق هيضيع على صف مش موجود
+            continue
+        _remind_pg_drop(rid)
+        if rid not in _remind_pending_drop:
+            done += 1
+    if done:
+        log.info("SANAD_REMIND pg retry ok=%d", done)
+    return done
 
 
 def restore_reminders() -> int:
@@ -9263,7 +9472,8 @@ async def _handle_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE, t
         return
 
     epoch, note = parsed
-    reminder_id = add_reminder(user.id, note, epoch)
+    # add_reminder بيكتب في Postgres كمان — من غير thread بيوقف حلقة الأحداث
+    reminder_id = await asyncio.to_thread(add_reminder, user.id, note, epoch)
     when = datetime.fromtimestamp(epoch, CAIRO)
     add_message(user.id, "user", text)
     add_message(user.id, "model", f"(اتسجل تذكير #{reminder_id}: {note} — {when.isoformat()})")
@@ -9416,7 +9626,7 @@ async def _import_ics(update, context, document) -> None:
     for due, text in events:
         if due <= now_epoch:
             continue
-        add_reminder(user.id, text, due)
+        await asyncio.to_thread(add_reminder, user.id, text, due)
         added += 1
     log.info("SANAD_ICS import events=%d added=%d", len(events), added)
     if not added:
@@ -9425,23 +9635,52 @@ async def _import_ics(update, context, document) -> None:
     await _send(message, "ضفت %d موعد من التقويم لتذكيراتك. /reminders بيوريك اللي عندك." % added)
 
 
+REMIND_MAX_SEND_FAILS = 5
+_remind_send_fails: dict[int, int] = {}
+
+
+async def _deliver_due_reminders(app: Application) -> int:
+    """بيبعت التذكيرات اللي وقتها جه. بيرجع عدد اللي اتبعت فعلاً.
+
+    التذكير مايتعلّمش «اتبعت» غير لما تيليجرام يقبله: لو الإرسال فشل مؤقتًا
+    (شبكة/تعليق) بنجرّبه تاني في الدورة الجاية بدل ما يضيع. بعد
+    REMIND_MAX_SEND_FAILS محاولات فاشلة (مستخدم عامل بلوك مثلاً) بنوقّف
+    المحاولة ونسجّل السبب.
+    """
+    delivered = 0
+    for row in due_reminders(int(time.time()), owner_id=_pilot_owner_id() if _private_pilot() else None):
+        rid = int(row["id"])
+        when = datetime.fromtimestamp(int(row["due_epoch"]), CAIRO)
+        late = int(time.time()) - int(row["due_epoch"])
+        body = f"⏰ تذكير: {row['text']}"
+        if late > 15 * 60:
+            body += f"\n(كان المفروض أفكرك {human_when(when)} — الخدمة كانت نايمة، آسف على التأخير)"
+        try:
+            await app.bot.send_message(int(row["user_id"]), body)
+        except TelegramError as exc:
+            fails = _remind_send_fails.get(rid, 0) + 1
+            _remind_send_fails[rid] = fails
+            log.warning("reminder %s send failed (%d/%d): %s",
+                        rid, fails, REMIND_MAX_SEND_FAILS, type(exc).__name__)
+            if fails >= REMIND_MAX_SEND_FAILS:
+                _remind_send_fails.pop(rid, None)
+                mark_reminder_sent(rid)
+                log.warning("reminder %s dropped after %d failed sends", rid, fails)
+            continue
+        _remind_send_fails.pop(rid, None)
+        mark_reminder_sent(rid)
+        delivered += 1
+        log.info("reminder %s sent", rid)
+    return delivered
+
+
 async def reminder_loop(app: Application) -> None:
     """كل ٢٠ ثانية يشوف التذكيرات اللي وقتها جه ويبعتها."""
     await asyncio.sleep(8)
     while True:
         try:
-            for row in due_reminders(int(time.time()), owner_id=_pilot_owner_id() if _private_pilot() else None):
-                when = datetime.fromtimestamp(int(row["due_epoch"]), CAIRO)
-                late = int(time.time()) - int(row["due_epoch"])
-                body = f"⏰ تذكير: {row['text']}"
-                if late > 15 * 60:
-                    body += f"\n(كان المفروض أفكرك {human_when(when)} — الخدمة كانت نايمة، آسف على التأخير)"
-                try:
-                    await app.bot.send_message(int(row["user_id"]), body)
-                except TelegramError as exc:
-                    log.warning("reminder %s send failed: %s", row["id"], exc)
-                mark_reminder_sent(int(row["id"]))
-                log.info("reminder %s sent to %s", row["id"], row["user_id"])
+            _flush_reminder_pg()
+            await _deliver_due_reminders(app)
         except Exception as exc:  # noqa: BLE001
             log.exception("reminder loop error: %s", exc)
         await asyncio.sleep(20)
@@ -10979,6 +11218,159 @@ def wants_pdf_to_word(caption: str) -> bool:
         or "حوله وورد" in low
 
 
+IMAGE_PDF_MAX_PAGES = 10
+_IMAGE_PDF_ALBUMS: dict[tuple[int, str], dict] = {}
+_IMAGE_PDF_TASKS: dict[tuple[int, str], "asyncio.Task"] = {}
+
+
+def _looks_like_document(img) -> bool:
+    """تقدير حذر: صورة ورق مستندات = خلفية فاتحة ومش مليانة ألوان.
+
+    بنقيس على نسخة صغيرة عشان يبقى رخيص، وأي فشل معناه «مش مستند» (بنرجع الصورة زي ما هي).
+    """
+    try:
+        from PIL import ImageStat
+
+        small = img.convert("RGB").resize((160, max(1, int(160 * img.height / max(1, img.width)))))
+        lum = small.convert("L")
+        hist = lum.histogram()
+        total = sum(hist) or 1
+        light_share = sum(hist[205:]) / total          # نسبة الفاتح جدًا (ورق)
+        mean_lum = ImageStat.Stat(lum).mean[0]
+        sat = ImageStat.Stat(small.convert("HSV").split()[1]).mean[0]
+        return light_share >= 0.35 and mean_lum >= 150 and sat <= 90
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _document_cleanup(img):
+    """تحسين «سكانر» خفيف وآمن للورق: تباين معتدل + وضوح، من غير قص ولا تحويل لأبيض وأسود.
+
+    بيحافظ على كل المحتوى: مفيش عتبة (threshold) ولا بتر، والنص الباهت بيفضل موجود.
+    لو أي خطوة فشلت أو الصورة مش شكلها مستند، بترجع زي ما هي.
+    """
+    if not _looks_like_document(img):
+        return img
+    try:
+        from PIL import ImageFilter, ImageOps
+
+        out = ImageOps.autocontrast(img.convert("RGB"), cutoff=1)
+        out = out.filter(ImageFilter.UnsharpMask(radius=1.2, percent=50, threshold=4))
+        return out
+    except Exception:  # noqa: BLE001
+        return img
+
+
+def _image_page(data: bytes):
+    """صفحة PDF من صورة: اتجاه EXIF صح، شفافية على أبيض، تحسين خفيف لو مستند، ومن غير أي قص."""
+    from PIL import Image, ImageOps
+
+    img = Image.open(io.BytesIO(data))
+    img = ImageOps.exif_transpose(img)          # الصورة بتنزل زي ما اتاخدت
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        return _document_cleanup(bg)
+    return _document_cleanup(img.convert("RGB"))
+
+
+def _pdf_file_name(stem: str = "ملف") -> str:
+    """اسم ملف PDF آمن — safe_name في sanad_office بيرجّع .docx (للوورد)."""
+    base = " ".join((stem or "").split())
+    base = re.sub(r'[\\/:*?"<>|\n\r\t]+', " ", base).strip()[:60].strip()
+    return f"{base or 'ملف'}.pdf"
+
+
+def images_to_pdf(images: list[bytes], resolution: int = 150) -> bytes:
+    """ملف PDF واحد بصفحة لكل صورة، بنفس الترتيب ونفس نسبة الأبعاد (مفيش قص)."""
+    if not images:
+        raise ValueError("no images")
+    if len(images) > IMAGE_PDF_MAX_PAGES:
+        raise ValueError("too many pages")
+    pages = [_image_page(data) for data in images]
+    out = io.BytesIO()
+    pages[0].save(out, format="PDF", resolution=resolution,
+                  save_all=len(pages) > 1, append_images=pages[1:])
+    return out.getvalue()
+
+
+async def _album_collect(update, context, group_id: str, data: bytes, caption: str,
+                         user_id: int, settings) -> None:
+    """بيجمع صور الألبوم (نفس media_group_id) وبعد سكون قصير بيطلع ملف PDF واحد.
+
+    تيليجرام بيبعت صور الألبوم رسايل منفصلة بنفس الـgroup_id، والكابشن بييجي على
+    صورة واحدة بس (غالبًا الأولى). عشان كده بنجمّع كل صورة في الألبوم من غير ما
+    نشترط إن الكابشن عليها، وبنثبت طلب الـPDF على الألبوم كله لما أي صورة تطلبه.
+    """
+    key = (int(getattr(update.effective_chat, "id", 0)), str(group_id))
+    entry = _IMAGE_PDF_ALBUMS.setdefault(key, {
+        "items": [], "images": [], "wants_pdf": False, "caption": "",
+        "message": update.effective_message, "context": context,
+        "user_id": int(user_id), "settings": settings, "skipped": 0,
+    })
+    if caption:
+        entry["caption"] = caption
+        if wants_image_to_pdf(caption):
+            entry["wants_pdf"] = True
+    if data and len(data) <= settings.max_file_mb * 1024 * 1024:
+        entry["images"].append(data)
+        entry["items"].append({"update": update, "context": context,
+                               "data": data, "caption": caption})
+    else:
+        entry["skipped"] += 1
+    old = _IMAGE_PDF_TASKS.pop(key, None)
+    if old is not None:
+        old.cancel()
+    _IMAGE_PDF_TASKS[key] = asyncio.create_task(_album_flush(key))
+
+
+async def _album_flush(key: tuple[int, str], delay: float = 1.2) -> None:
+    try:
+        await asyncio.sleep(delay)
+    except asyncio.CancelledError:
+        return
+    entry = _IMAGE_PDF_ALBUMS.pop(key, None)
+    _IMAGE_PDF_TASKS.pop(key, None)
+    if not entry:
+        return
+    message = entry["message"]
+    if not entry["wants_pdf"]:
+        # ألبوم عادي من غير طلب PDF: كل صورة بتتعامل زي ما كانت بتتعامل قبل كده
+        for item in entry["items"]:
+            try:
+                await _handle_file_payload(item["update"], item["context"], item["data"],
+                                           "image/jpeg", "صورة", entry["settings"],
+                                           allow_album=False)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_ALBUM replay_failed %s", type(exc).__name__)
+        return
+    images = entry["images"][:IMAGE_PDF_MAX_PAGES]
+    extra = len(entry["images"]) - len(images)
+    if not images:
+        await _send(message, "مقدرتش أنزّل صور الألبوم. جرّب تبعتها تاني.")
+        return
+    try:
+        pdf_bytes = await asyncio.to_thread(images_to_pdf, images)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_CONVERT album_pdf_failed %s", type(exc).__name__)
+        await _send(message, "مقدرتش أجمع الصور في PDF. جرّب صور أوضح أو أصغر.")
+        return
+    pages = len(images)
+    note = f"الصور بقت ملف PDF ({_ar_num(pages)} صفحة)."
+    if extra or entry["skipped"]:
+        note += "\n(في صور زيادة أو مش مقروءة اتشالت — الحد %d صورة في الملف.)" % IMAGE_PDF_MAX_PAGES
+    try:
+        await message.reply_document(document=io.BytesIO(pdf_bytes),
+                                     filename=_pdf_file_name("صور"), caption=note)
+    except TelegramError as exc:
+        log.warning("SANAD_CONVERT album_send_failed %s", type(exc).__name__)
+        await _send(message, "الملف اتعمل بس مقدرتش أبعته. جرّب تاني.")
+        return
+    bump(int(entry["user_id"]), "files")
+    log.info("SANAD_CONVERT op=album2pdf pages=%d bytes=%d", pages, len(pdf_bytes))
+
+
 def wants_image_to_pdf(caption: str) -> bool:
     low = (caption or "").casefold()
     if not any(word in low for word in ("pdf", "بيدياف", "بي دي اف")):
@@ -11032,18 +11424,14 @@ async def _convert_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, data
         return True
     if mime.startswith("image/") and wants_image_to_pdf(caption):
         try:
-            from PIL import Image
-            image = Image.open(io.BytesIO(data)).convert("RGB")
-            out = io.BytesIO()
-            image.save(out, format="PDF", resolution=150)
-            pdf_bytes = out.getvalue()
+            pdf_bytes = images_to_pdf([data])
         except Exception as exc:  # noqa: BLE001
             log.warning("SANAD_CONVERT image_pdf_failed %s", type(exc).__name__)
             await _send(message, "مقدرتش أحول الصورة لـPDF. جرّب صورة تانية.")
             return True
         try:
             await message.reply_document(document=io.BytesIO(pdf_bytes),
-                                         filename=office_tools.safe_name(stem + "-pdf"),
+                                         filename=_pdf_file_name(stem),
                                          caption="الصورة بقت ملف PDF.")
         except TelegramError as exc:
             log.warning("SANAD_CONVERT send_failed %s", type(exc).__name__)
@@ -14495,11 +14883,13 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 return
             items = [q for q in params.get("q", []) if q.strip()][:12]
             group = (params.get("group") or ["0"])[0] == "1"
-            chat = int((params.get("chat") or ["777"])[0] or 777)
+            # متسميهاش chat: الاسم ده مستخدم في /logtest فوق، وأي إسناد هنا
+            # بيخلّي Python يعتبره متغير محلي في do_GET كله → UnboundLocalError.
+            fun_chat_id = int((params.get("chat") or ["777"])[0] or 777)
             uid = int((params.get("uid") or ["555"])[0] or 555)
             lines = []
             for q in items:
-                got = style_reply(q) or games_reply(q, chat, uid, is_group=group)
+                got = style_reply(q) or games_reply(q, fun_chat_id, uid, is_group=group)
                 lines.append("Q: " + q)
                 lines.append("A: " + (got.replace("\n", " ⏎ ") if got else "[مفيش رد محلي — بيروح للموديل]"))
             lines.append("points=%d" % game_points(uid))

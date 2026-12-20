@@ -43,14 +43,46 @@ def _get(url: str, timeout: int = 90) -> tuple[int, str]:
         return resp.status, resp.read().decode("utf-8", "ignore")
 
 
-def run_local_tests() -> list[tuple[str, bool, str]]:
-    """كل ملفات test_*.py في الريبو."""
+MISSING_MODULE_MARK = "ModuleNotFoundError: No module named"
+
+
+def missing_module(output: str) -> str | None:
+    """اسم موديول ناقص من رسالة الاستيراد — بس لو مش موجود في الريبو نفسه.
+
+    الاختبارات اللي بتستورد موديول مش موجود في الشجرة دي مش بتخص التطبيق الشغّال،
+    وبنقولها بالاسم بدل ما نعديها في السكات.
+    """
+    for line in (output or "").splitlines():
+        if MISSING_MODULE_MARK in line:
+            name = line.split(MISSING_MODULE_MARK, 1)[1].strip().strip("'\"")
+            base = name.split(".")[0]
+            if base and not (HERE / f"{base}.py").exists() and not (HERE / base).exists():
+                return base
+    return None
+
+
+def run_local_tests(skip_missing: bool = False) -> list[tuple[str, bool, str]]:
+    """كل ملفات test_*.py في الريبو.
+
+    skip_missing: بتتعامل مع اختبارات بتستورد موديول مش موجود في الشجرة كـ«متخطّية»
+    مع طباعة اسمها واسم الموديول. مقفولة افتراضيًا — البوابة تفضل حمراء لوحدها.
+    """
     rows: list[tuple[str, bool, str]] = []
     for path in sorted(HERE.glob("test_*.py")):
         proc = subprocess.run([sys.executable, str(path)], cwd=str(HERE),
                               capture_output=True, text=True, timeout=240)
-        tail = (proc.stdout or proc.stderr or "").strip().splitlines()
-        rows.append((path.name, proc.returncode == 0, tail[-1][:90] if tail else ""))
+        out = (proc.stdout or "") + (proc.stderr or "")
+        tail = out.strip().splitlines()
+        ok = proc.returncode == 0
+        detail = tail[-1][:90] if tail else ""
+        missing = None if ok else missing_module(out)
+        if missing and skip_missing:
+            detail = f"متخطّي: موديول مش في الشجرة ({missing})"
+            rows.append((path.name, True, detail))
+            continue
+        if missing:
+            detail = f"موديول ناقص في الشجرة: {missing}"
+        rows.append((path.name, ok, detail))
     return rows
 
 
@@ -109,7 +141,7 @@ def main() -> int:
     args = set(sys.argv[1:])
     rows: list[tuple[str, bool, str]] = []
     if "--live" not in args:
-        rows += run_local_tests()
+        rows += run_local_tests(skip_missing="--skip-missing-modules" in args)
     if "--local" not in args:
         rows += run_live_checks()
 
