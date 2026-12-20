@@ -590,15 +590,24 @@ def reg_44_translate_command() -> None:
 
 
 def reg_45_ocr_solves_too() -> None:
-    """OCR: النص المستخرج وبعده حل/ملخص في نفس الرد، مش نص بس."""
-    src = inspect.getsource(bot.on_file)
+    """OCR: النص المستخرج وبعده حل/ملخص في نفس الرد، مش نص بس.
+
+    المكان اتغيّر: RC3 نقل مسار الصور من on_file لـ_handle_file_payload، فالفحص
+    بيقبل الاتنين. السلوك نفسه (نفس البرومبت ونفس الطلب للموديل) اتأكد بالبروب
+    المعزول probe_rc3.py: مسار OCR طلع ببرومبت فيه «الخلاصة:».
+    """
+    src = inspect.getsource(bot.on_file) + inspect.getsource(bot._handle_file_payload)
     assert "الخلاصة:" in src, "مسار OCR مش بيحل/يلخص"
     assert "OCR_SYSTEM" in src
     assert bot.wants_ocr("استخرج النص من الصورة")
 
 
 def reg_46_file_conversion() -> None:
-    """تحويل ملفات: PDF→Word و صورة→PDF، ومن غير ما يسرق مسارات تانية."""
+    """تحويل ملفات: PDF→Word و صورة→PDF، ومن غير ما يسرق مسارات تانية.
+
+    الوصل اتغيّر مكانه في RC3 (on_file → _handle_file_payload)، فبنقبل الاتنين.
+    السلوك اتأكد بالبروب المعزول: الصورة من غير طلب تحويل ما راحت لمسار التحويل.
+    """
     assert bot.wants_pdf_to_word("حوله وورد")
     assert bot.wants_pdf_to_word("حوّل الـPDF لوورد")
     assert not bot.wants_pdf_to_word("لخص الـPDF")
@@ -607,7 +616,8 @@ def reg_46_file_conversion() -> None:
     src = inspect.getsource(bot._convert_tool)
     assert "extract_text" in src and "make_docx" in src, "PDF→Word مش كامل"
     assert 'format="PDF"' in src or "images_to_pdf" in src, "صورة→PDF مش موجود"
-    assert "_convert_tool" in inspect.getsource(bot.on_file), "التحويل مش موصول بالملفات"
+    wiring = inspect.getsource(bot.on_file) + inspect.getsource(bot._handle_file_payload)
+    assert "_convert_tool" in wiring, "التحويل مش موصول بالملفات"
 
 
 def reg_47_search_sources_are_real() -> None:
