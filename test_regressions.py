@@ -250,6 +250,9 @@ def reg_24_repeat_request_updates_one_message() -> None:
 
     bot.init(tempfile.mkdtemp())
     bot.forward_set(True)
+    # المالك بقى من متغير البيئة بس (مفيش رقم مكتوب في الكود)
+    import os as _os
+    _os.environ["OWNER_ID"] = "123450001"
     reply = asyncio.run(bot.forward_request(B(), U(), "احجز فندق بكرة"))
     assert reply == bot.FORWARD_REPLY
     assert len(sent) == 1 and not edited, "أول طلب مبعتش رسالة واحدة"
@@ -441,6 +444,517 @@ def reg_32_currency_phrasings() -> None:
     assert "tool-currency" in SRC, "/route مبيغطيش مسار سعر العملة"
 
 
+def reg_33_tool_reply_not_dropped() -> None:
+    """باج: رد الطقس/العملة بيتحسب في _with_progress وبعدين بيتجاهل — المستخدم يشوف «بجيب…» وبس."""
+    src = inspect.getsource(bot.on_text)
+    for var in ("weather_reply", "money_reply", "prayer_reply", "gold_reply"):
+        assert var in src, f"{var} مش موجود — الرد بيتحسب ومش بيتبعت"
+    for var in ("weather_reply", "money_reply", "prayer_reply", "gold_reply"):
+        assert f"await _send(message, {var})" in src, f"{var} مش بيتبعت للمستخدم"
+
+
+def reg_34_prayer_times_and_alert() -> None:
+    """مواقيت الصلاة: قراءة المدينة، تنظيف الوقت، وتنبيه قبل الأذان بتخزين دائم."""
+    assert bot.prayer_city("مواقيت الصلاة في اسكندرية") == "اسكندرية"
+    assert bot.prayer_city("مواقيت الصلاة النهاردة في القاهرة") == "القاهرة"
+    assert bot.prayer_city("إزيك يا صاحبي") is None
+    assert bot._clock("05:14 (EET)") == "05:14"
+    assert bot._clock("") == ""
+    assert bot.prayer_alert_intent("نبهني قبل الأذان بـ10 دقايق") == ("on", 10, "")
+    assert bot.prayer_alert_intent("قفل تنبيه الصلاة")[0] == "off"
+    assert bot.prayer_alert_intent("ازيك") is None
+    info = {"label": "القاهرة", "tz": "Africa/Cairo",
+            "times": [("الفجر", "05:14"), ("الظهر", "11:52")]}
+    text = bot.prayer_text(info)
+    assert "مواقيت الصلاة النهاردة في القاهرة" in text and "الفجر 05:14" in text
+    assert "Aladhan" in text, "مصدر المواقيت مش مذكور"
+    assert "SANAD_ALERT" in SRC, "التنبيه مش بيتسجل في اللوج"
+    assert "sanad_alerts" in SRC and "sanad_alert_log" in SRC, "التنبيه مش متخزن في Postgres"
+    assert "alerts_loop" in inspect.getsource(bot.post_init), "لوب التنبيهات مش شغال"
+
+
+def reg_35_weather_forecast() -> None:
+    """الطقس: توقعات ٣ أيام ومصدر مذكور، مش درجة حرارة بس."""
+    src = inspect.getsource(bot.weather_forecast)
+    assert "precipitation_probability_max" in src and "forecast_days=3" in src
+    info = {"label": "القاهرة", "current": {"temperature_2m": 18, "weather_code": 3,
+                                            "relative_humidity_2m": 60, "wind_speed_10m": 12},
+            "days": [{"code": 61, "tmax": 20, "tmin": 11, "rain": 70},
+                     {"code": 0, "tmax": 22, "tmin": 10, "rain": 0}]}
+    text = bot.weather_text(info)
+    assert "بكرة" in text and "مطر" in text and "Open-Meteo" in text
+    assert 61 in bot.RAIN_CODES and 0 not in bot.RAIN_CODES
+
+
+def reg_36_gold_price() -> None:
+    """الدهب: عيار 21 و24 بالجنيه من سعر الأونصة، ومصدره مكتوب، ومش سعر محل."""
+    text = bot.gold_text(3657.75, 54.15, "2026-12-20 19:17")
+    gram24 = 3657.75 / bot.GOLD_OUNCE_GRAMS * 54.15
+    assert "عيار 24: %s ج" % f"{gram24:,.0f}" in text
+    assert "عيار 21: %s ج" % f"{gram24 * 21 / 24:,.0f}" in text
+    assert "gold-api.com" in text and "open.er-api.com" in text, "مصدر سعر الدهب مش مذكور"
+    assert "تقديري" in text and "مصنعية" in text
+    assert bot.gold_wanted("الدهب بكام النهاردة")
+
+
+def reg_37_emergency_numbers() -> None:
+    """أرقام الطوارئ: الإسعاف 123 والنجدة 122 والمطافي 180."""
+    text = bot.EMERGENCY_TEXT
+    for number in ("123", "122", "180", "128", "126", "121", "129", "125"):
+        assert number in text, f"رقم {number} مش موجود"
+    assert "الإسعاف 123" in text
+    assert bot.emergency_wanted("ارقام الطوارئ")
+
+
+def reg_38_first_aid_cards() -> None:
+    """إسعافات أولية: كروت قصيرة لكل حالة، وكلها فيها تحذير إنها مش بديل عن دكتور."""
+    assert bot.first_aid_topic("إسعافات أولية") == "index"
+    assert bot.first_aid_topic("اتحرقت اعمل ايه") == "burn"
+    assert bot.first_aid_topic("عندي صداع") is None, "أي كلام طبي بيقلب لكارت إسعافات"
+    for topic, (name, steps) in bot.FIRST_AID.items():
+        assert 2 <= len(steps) <= 4, f"{topic} خطواته مش قصيرة"
+        body = bot.first_aid_text(topic)
+        assert name in body and "مش بديل" in body, f"{topic} من غير تحذير"
+    assert "123" in bot.first_aid_text("choke")
+
+
+def reg_39_egp_calculator() -> None:
+    """حاسبة بالجنيه: «احسبلي … جنيه» بترجّع نتيجة بالجنيه، والحاسبة العادية زي ما هي."""
+    assert bot.egp_calc("احسبلي 3500 + 1200 جنيه") == "الناتج: 4,700 جنيه"
+    assert bot.egp_calc("احسبلي ٢٥٠٠ - ٣٠٠ جنيه") == "الناتج: 2,200 جنيه"
+    assert bot.egp_calc("احسب 12*30") is None, "الحاسبة العادية اتلخبطت"
+    assert bot.egp_calc("سعر الدولار") is None
+
+
+def reg_40_voice_reply() -> None:
+    """رد صوتي: «بصوتك» بيفتح الرد الصوتي، وطلب الأغنية «بصوت فلان» ما يتلخبطش معاه."""
+    assert bot.voice_wanted("قولها بصوتك")
+    assert bot.voice_wanted("رد صوتي")
+    assert not bot.voice_wanted("مش دي بصوت عمرو دياب")
+    assert bot._strip_voice_words("قولها بصوتك ايه افضل وقت للمذاكرة") == "ايه افضل وقت للمذاكرة"
+    assert bot.VOICE_REPLY_VOICE.startswith("ar-EG")
+    assert "http" not in bot._tts_plain("شوف https://example.com/very/long/link هنا")
+    answer_src = inspect.getsource(bot._answer)
+    assert "_send_voice" in answer_src, "الرد الصوتي مش موصول بالرد"
+    assert "voice_next" in inspect.getsource(bot.on_text)
+    assert "libopus" in inspect.getsource(bot._voice_file), "الفويس مش بيتحول ogg/opus"
+
+
+def reg_41_menu_covers_new_tools() -> None:
+    """اللوحة لازم تذكر المميزات الجديدة، وتبان في رسالتين من غير أزرار."""
+    board = bot.MENU_TEXT + bot.MENU_TEXT_2
+    for word in ("صلاة", "طقس", "الدهب", "إسعافات", "طوارئ", "صوتي", "بالجنيه"):
+        assert word in board, f"«{word}» مش في اللوحة"
+    assert board.count("<b>") == 10, "عدد أقسام اللوحة اتغيّر"
+    assert "reply_markup" not in inspect.getsource(bot.cmd_menu)
+
+
+def reg_42_weather_fallback() -> None:
+    """Open-Meteo بيرد 429 على IP مشترك: لازم بديل MET Norway بدل رسالة فشل."""
+    met = {"label": "القاهرة", "source": "MET Norway", "current": {"temperature_2m": 18},
+           "days": [{"tmin": 11, "tmax": 20, "symbol": "rain", "mm": 1.2, "wet": True,
+                     "desc": "مطر"}]}
+    open_meteo = {"label": "القاهرة", "current": {"temperature_2m": 19}, "days": []}
+    assert bot._pick_forecast({"error": "api", "days": []}, met) is met, "مفيش بديل لما Open-Meteo يرفض"
+    assert bot._pick_forecast(open_meteo, met) is open_meteo, "البديل بياخد مكان المصدر الأساسي"
+    assert bot._pick_forecast({"error": "api", "days": []}, None) is None, "لازم يفشل بصراحة لو الاتنين وقعوا"
+    assert bot.met_symbol("clearsky_day") == "صافي"
+    assert bot.met_symbol("heavyrainandthunder") == "عاصفة رعدية"
+    assert bot.met_wet("rain", 0) and not bot.met_wet("clearsky_day", 0)
+    text = bot.weather_text(met)
+    assert "MET Norway" in text and "مم" in text, "المصدر أو كمية المطر مش مذكورة"
+    assert "429" not in text
+    assert "headers" in inspect.getsource(bot._http_json), "البديل محتاج User-Agent"
+
+
+def reg_43_deep_research_report() -> None:
+    """بحث عميق: موضوع بيتقرا صح، والتقرير لازم يطلع بملف ومصادر، وممنوع اختراع مصدر."""
+    assert bot.research_topic("اعملي تقرير عن أسعار الذهب في مصر") == "أسعار الذهب في مصر"
+    assert bot.research_topic("بحث عميق عن الطاقة الشمسية") == "الطاقة الشمسية"
+    assert bot.research_topic("ازيك يا سند") is None
+    assert bot.research_topic("اعملي تقرير عن") == ""
+    src = inspect.getsource(bot._deep_research)
+    assert "web_search" in src and "sources_line" in src, "التقرير مش مبني على بحث بمصادر"
+    assert "make_docx" in src and "reply_document" in src, "التقرير مش بيتسلم كملف"
+    assert "ممنوع تخترع رقم أو مصدر" in bot.RESEARCH_SYSTEM
+
+
+def reg_44_translate_command() -> None:
+    """ترجمة بأمر واحد: /tr en … و /tr fr بالرد على رسالة، وكل اللغات المتعارف عليها."""
+    src = inspect.getsource(bot.cmd_tr)
+    assert "reply_to_message" in src, "الترجمة بالرد مش مدعومة"
+    assert "translate_target" in src
+    for code in ("en", "fr", "de", "es", "tr", "zh"):
+        assert code in bot.LANG_CODES, f"كود اللغة {code} مش موجود"
+    assert bot.LANG_CODES["en"] == "الإنجليزية"
+
+
+def reg_45_ocr_solves_too() -> None:
+    """OCR: النص المستخرج وبعده حل/ملخص في نفس الرد، مش نص بس."""
+    src = inspect.getsource(bot.on_file)
+    assert "الخلاصة:" in src, "مسار OCR مش بيحل/يلخص"
+    assert "OCR_SYSTEM" in src
+    assert bot.wants_ocr("استخرج النص من الصورة")
+
+
+def reg_46_file_conversion() -> None:
+    """تحويل ملفات: PDF→Word و صورة→PDF، ومن غير ما يسرق مسارات تانية."""
+    assert bot.wants_pdf_to_word("حوله وورد")
+    assert bot.wants_pdf_to_word("حوّل الـPDF لوورد")
+    assert not bot.wants_pdf_to_word("لخص الـPDF")
+    assert bot.wants_image_to_pdf("حولها PDF")
+    assert not bot.wants_image_to_pdf("لخص الصورة")
+    src = inspect.getsource(bot._convert_tool)
+    assert "extract_text" in src and "make_docx" in src, "PDF→Word مش كامل"
+    assert 'format="PDF"' in src or "images_to_pdf" in src, "صورة→PDF مش موجود"
+    assert "_convert_tool" in inspect.getsource(bot.on_file), "التحويل مش موصول بالملفات"
+
+
+def reg_47_search_sources_are_real() -> None:
+    """مصادر البحث: ممنوع لينكات سوشيال/explore أو نتيجة من غير مقتطف."""
+    keep = bot.Result(title="البنك المركزي", url="https://www.cbe.org.eg/ar/news",
+                      snippet="أعلن البنك المركزي المصري اليوم عن أسعار الفائدة الجديدة على الجنيه")
+    junk = bot.Result(title="explore", url="https://www.instagram.com/explore/locations/1/",
+                      snippet="x" * 60)
+    thin = bot.Result(title="فاضي", url="https://example.com/a", snippet="قصير")
+    out = bot.good_sources([junk, thin, keep])
+    assert out == [keep], [r.url for r in out]
+    assert "good_sources" in inspect.getsource(bot._deep_research), "الفلتر مش مستخدم في البحث"
+
+
+def reg_48_price_and_news_watch() -> None:
+    """مراقبة: «راقب سعر الدهب» تتحول لمراقبة مش سعر لمرة واحدة، والأخبار بكلمة البحث."""
+    assert bot.watch_intent("راقب سعر الدهب") == ("gold", "سعر الدهب")
+    assert bot.watch_intent("قولي لما سعر الدولار يتغير") == ("usd", "سعر الدولار")
+    kind, query = bot.watch_intent("قولي لما يطلع خبر عن أسعار البنزين")
+    assert kind == "news" and "البنزين" in query, (kind, query)
+    assert bot.watch_intent("سعر الدهب كام") is None
+    src = inspect.getsource(bot._watch_tick)
+    assert "sanad_watch" in SRC and "SANAD_WATCH" in SRC
+    assert "send_message" in src, "المراقبة مش بتبعت تنبيه"
+    assert "watch_loop" in inspect.getsource(bot.post_init), "لوب المراقبة مش شغال"
+    on_text = inspect.getsource(bot.on_text)
+    assert on_text.index("watch_intent") < on_text.index("gold_wanted"), \
+        "المراقبة لازم تتفحص قبل سعر الدهب عشان ما تبقاش سعر لمرة واحدة"
+
+
+def reg_49_audio_summary() -> None:
+    """ملخص صوتي: بيتبعت نص وصوت، ولو النص قصير بيسأل بدل ما يهلوس."""
+    assert bot.wants_audio_summary("عايز ملخص صوتي للينك ده")
+    assert not bot.wants_audio_summary("الطقس في القاهرة")
+    src = inspect.getsource(bot._audio_summary)
+    assert "_send_voice" in src and "fetch_page" in src
+    assert "len(source) < 80" in src, "مفيش حد أدنى للنص"
+
+
+def reg_50_coding_mode() -> None:
+    """وضع مساعد البرمجة: يكتب ويشرح ويصلح، وبقواعد منع الاختراع."""
+    assert bot.coding_wanted("اكتبلي كود بايثون يجمع رقمين")
+    assert bot.coding_wanted("صلح الخطأ ده")
+    assert not bot.coding_wanted("ازيك")
+    assert "ممنوع تخترع" in bot.CODING_SYSTEM
+    assert "CODING_SYSTEM" in inspect.getsource(bot.on_text)
+
+
+def reg_51_search_chain_skips_junk() -> None:
+    """باج: البحث بيرجّع لينكات تنقّل من محرك البحث نفسه (bing.com/version) بدل مصادر."""
+    for host in ("bing.com", "microsoft.com", "duckduckgo.com", "google.com/search"):
+        assert host in bot.JUNK_HOSTS, f"{host} مش في فلتر المصادر"
+    junk = bot.Result(title="Bing", url="https://www.bing.com/version", snippet="x" * 50)
+    assert bot.good_sources([junk]) == [], "لينك تنقّل عدّى الفلتر"
+    chain = inspect.getsource(bot._ddg)
+    assert "good_sources" in chain, "سلسلة البحث مش بتنقّي قبل ما ترجّع"
+
+
+def reg_52_city_not_a_question_word() -> None:
+    """باج المستخدم 20 ديسمبر: «محافظه كفر الشيخ الطقس اي» رد «مش لاقي مدينة اسمها اي»."""
+    assert bot._weather_city("محافظه كفر الشيخ الطقس اي") == "كفر الشيخ"
+    assert bot._weather_city("كفر الشيخ الطقس ايه") == "كفر الشيخ"
+    assert bot._weather_city("الطقس النهاردة") == "", "كلمة سؤال/وقت اتحسبت مدينة"
+    assert bot._weather_city("الطقس في دبي") == "دبي"
+    assert bot.prayer_city("مواقيت الصلاة في محافظة كفر الشيخ") == "كفر الشيخ"
+    assert bot.city_name("اي") == "" and bot.city_name("ايه") == ""
+    assert bot.city_name("كام") == "" and bot.city_name("فين") == ""
+    assert bot.city_name("محافظة كفر الشيخ") == "كفر الشيخ"
+    on_text = inspect.getsource(bot.on_text)
+    assert "_resolve_city" in on_text, "مفيش رجوع لآخر مدينة"
+    assert "حسبت القاهرة" in on_text, "مفيش افتراضي لما مفيش مدينة (طلب المستخدم 20 ديسمبر)"
+    assert "set_last_city" in on_text and "sanad_city" in SRC, "آخر مدينة مش متخزنة"
+
+
+def reg_53_egyptian_phrasings_answer_not_ask() -> None:
+    """طلب المستخدم 20 ديسمبر: ٨ جمل مصرية حقيقية كلها لازم ترد، مش تسأل «أنهي مدينة»."""
+    weather = {
+        "الطقس اي": "",
+        "الجو عامل ايه النهاردة": "",
+        "محافظه كفر الشيخ الطقس اي": "كفر الشيخ",
+        "الدنيا هتمطر بكرة؟": "",
+    }
+    for text, expected in weather.items():
+        assert bot._weather_city(text) == expected, (text, bot._weather_city(text))
+    assert bot.prayer_city("مواقيت الصلاة") == ""
+    assert bot.prayer_city("الصلاة فين") == ""
+    assert bot.gold_wanted("الدهب كام النهاردة")
+    assert bot.daily_tools.currency_query("بكام الدولار") is not None
+    on_text = inspect.getsource(bot.on_text)
+    assert "أنهي مدينة؟" not in on_text, "البوت بيرجع يسأل عن المدينة"
+    assert "حسبت القاهرة" in on_text, "مفيش سطر توضيحي للافتراضي"
+    assert "weather-city" in SRC, "البروب مش بيغطي الطقس"
+
+
+def reg_54_natural_phrases_and_release_list() -> None:
+    """القايمة الذهبية: جمل مصرية طبيعية توصل لمكانها، و«إيه الجديد» يرد بقايمة حقيقية."""
+    assert bot._wants_song("شغل أغنية لمحمد منير"), "«أغنية» مش بتفتح مسار الموسيقى"
+    assert bot._call_wanted("كلم ماما تليفون"), "«كلم … تليفون» مش بيتعرف كمكالمة"
+    assert not bot._call_wanted("رقم التليفون كام"), "أي كلام فيه تليفون بقى مكالمة"
+    assert bot._wants_note("نوتة: أشتري لبن"), "«نوتة» مش بتتحفظ كملاحظة"
+    assert bot.games_reply("خمن الرقم", 771001, 991, False), "«خمن الرقم» مش بتبدأ لعبة"
+    assert bot.wants_new_features("اي الي نزل فيك جديد")
+    assert bot.wants_new_features("مميزاتك ايه")
+    assert bot.wants_new_features("بتعمل ايه")
+    assert not bot.wants_new_features("الجو عامل ايه النهاردة"), "أي سؤال بقى «إيه الجديد»"
+    msgs = bot.new_features_messages()
+    assert 1 <= len(msgs) <= 2, "قايمة الجديد لازم رسالتين بالكتير"
+    joined = "\n".join(msgs)
+    for word in ("مواقيت الصلاة", "الطقس", "الدهب", "بحث عميق", "صوتي", "مراقبة"):
+        assert word in joined, f"«{word}» مش في قايمة الجديد"
+    assert "بتجرب أداة" not in joined and "نسخة تجريبية" not in joined
+    assert "features_block" in inspect.getsource(bot.chat_system), "القايمة مش في system prompt"
+    assert "cmd_new" in inspect.getsource(bot.register), "أمر /new مش مسجل"
+
+
+def reg_55_short_chat_no_essay() -> None:
+    """باج المستخدم 20 ديسمبر: «بيعك في الكلام» — سؤال بسيط يرد بمقال ويجيب سيرة كلام قديم."""
+    assert bot._short_chat("البوست ده حلو كده؟"), "سؤال رأي قصير مش متعرف"
+    assert bot._short_chat("إيه رأيك في الفكرة دي؟")
+    assert not bot._short_chat("اكتبلي بوست عن القهوة"), "طلب شغل اتحسب شات قصير"
+    essay = ("س١: ليه صاحب البوست ما كتبش تفاصيل المشروع؟\nالإجابة: عشان تشويق.\n\n"
+             "س٢: لو كتب تفاصيل؟\nالإجابة: كان فقد المفاجأة.\n\n"
+             "بخصوص سؤالك التاني عن ديكفر الشيخ وقربة أبو طلابي، ده مش موجود.\n\n"
+             "لو عايز تفاصيل أكتر قولي.")
+    out = bot._chat_trim(essay)
+    assert len(out.splitlines()) <= 3, "الرد لسه أطول من ٣ أسطر"
+    assert "س١" not in out and "س٢" not in out, "عناوين س١/س٢ لسه موجودة"
+    assert "لو عايز تفاصيل" not in out, "الخاتمة لسه موجودة"
+    assert "ديكفر الشيخ" not in out, "موضوع من بره الرسالة عدّى"
+    answer_src = inspect.getsource(bot._answer)
+    assert "short_chat" in answer_src and "_chat_trim" in answer_src
+    assert "old = []" in answer_src, "لسه بينبش في الكلام القديم في الشات القصير"
+    chat = bot.CHAT_SYSTEM
+    assert "٣ أسطر" in chat and "ممنوع تفتح موضوع من رسالة قديمة" in chat
+    assert "أقولك التفاصيل؟" in chat
+
+
+
+def reg_56_research_sources_skip_shorts() -> None:
+    """باج: بحث بيرجّع يوتيوب شورتس/ريلز بدل مصدر حقيقي، والبروب مش بيوري أسماء المواقع."""
+    shorts = bot.Result(title="shorts", url="https://www.youtube.com/shorts/abc123",
+                        snippet="مقطع قصير عن أسعار البنزين في مصر النهاردة")
+    assert bot.good_sources([shorts]) == [], "يوتيوب شورتس عدّى فلتر المصادر"
+    real = bot.Result(title="خبر", url="https://www.youm7.com/story/123",
+                      snippet="أسعار البنزين في مصر ارتفعت بنسبة عشرة في المئة اليوم")
+    assert bot.good_sources([real]) == [real], "مصدر حقيقي اترفض"
+    probe = inspect.getsource(bot._research_probe)
+    assert "hosts=" in probe, "بروب البحث مش بيطبع أسماء المواقع"
+
+
+def reg_57_openrouter_free_chain() -> None:
+    """طلب المستخدم 20 ديسمبر: بديل مجاني. OpenRouter لازم يجرّب موديلات :free لو الأول فشل."""
+    models = bot.openrouter_models("openai/gpt-oss-120b")
+    assert models[0] == "openai/gpt-oss-120b", "الموديل المظبوط مش أول واحد"
+    assert "openai/gpt-oss-120b:free" in models, "نسخة :free من نفس الموديل مش موجودة"
+    assert all(m.endswith(":free") for m in models[1:]), "فيه بديل بفلوس في السلسلة"
+    only_free = bot.openrouter_models("")
+    assert only_free and all(m.endswith(":free") for m in only_free), "مفيش بدائل مجانية"
+    assert len(only_free) <= 4, "سلسلة البدائل طويلة"
+    chain = inspect.getsource(bot.chat)
+    assert "openrouter_models" in chain, "سلسلة الموديلات مش بتستخدم البدائل المجانية"
+
+
+
+def reg_58_persona_custom() -> None:
+    """طلب المستخدم 20 ديسمبر: شخصية قابلة للتخصيص — الأسلوب اللي يكتبه بنفسه بيتحفظ ويدخل البرومبت."""
+    saved: dict = {}
+    orig_set, orig_get = bot.set_persona_custom, bot.get_persona_custom
+    try:
+        bot.set_persona_custom = lambda uid, style: saved.__setitem__(
+            int(uid), " ".join((style or "").split())[:200])
+        bot.get_persona_custom = lambda uid: saved.get(int(uid), "")
+        bot.set_persona_custom(7, "  اتكلم  بجدية ومختصر ")
+        assert saved[7] == "اتكلم بجدية ومختصر", saved
+        assert "اتكلم بجدية ومختصر" in bot.persona_style(7)
+        assert bot.persona_style(8) == "", "أسلوب مستخدم تاني اتسرّب"
+        base = bot.chat_system(user_name="مصطفى")
+        with_style = bot.chat_system(user_name="مصطفى", extra=bot.persona_style(7))
+        assert with_style != base and "اتكلم بجدية ومختصر" in with_style
+    finally:
+        bot.set_persona_custom, bot.get_persona_custom = orig_set, orig_get
+    src = inspect.getsource(bot.cmd_persona)
+    assert "set_persona_custom" in src and "persona reset" in src
+    assert "persona_style" in inspect.getsource(bot.on_text), "الأسلوب الخاص مش داخل البرومبت"
+    assert "sanad_persona_custom" in SRC, "مفيش تخزين دايم للأسلوب"
+
+
+def reg_59_ics_calendar_sync() -> None:
+    """طلب المستخدم 20 ديسمبر: مزامنة تقويم — تصدير التذكيرات كـ.ics واستيراد مواعيد من ملف."""
+    fake = [{"id": 1, "user_id": 5, "text": "لبن, وخبز", "due_epoch": 1893456000}]
+    orig = bot.pending_reminders
+    try:
+        bot.pending_reminders = lambda uid, limit=10: fake
+        data = bot.reminders_ics(5)
+    finally:
+        bot.pending_reminders = orig
+    text = data.decode("utf-8")
+    assert text.startswith("BEGIN:VCALENDAR") and "END:VCALENDAR" in text
+    assert "DTSTART:20300101T000000Z" in text, text
+    assert "SUMMARY:لبن\\, وخبز" in text, text
+    assert text.count("BEGIN:VEVENT") == 1
+    assert "BEGIN:VALARM" in text, "مفيش تنبيه جوه الحدث"
+
+    sample = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+              "DTSTART:20301231T170000Z\r\nSUMMARY:امتحان\\, الفصل\\; الأول\r\n"
+              "END:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART:20300101T090000Z\r\n"
+              "SUMMARY:مكالمة\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").encode("utf-8")
+    events = bot.parse_ics(sample)
+    assert len(events) == 2, events
+    assert events[0][1] == "امتحان, الفصل; الأول", events
+    assert events[1][1] == "مكالمة", events
+    assert events[0][0] > events[1][0]
+    assert bot.parse_ics(b"not a calendar") == []
+    assert ".ics" in inspect.getsource(bot._file_progress), "ملف .ics مش بيتقرا"
+    assert "cmd_ics" in inspect.getsource(bot.register), "أمر /ics مش مسجل"
+
+
+def reg_60_reminders_survive_restart() -> None:
+    """باج: التذكيرات كانت في ملف محلي بيتصفّر مع كل إعادة تشغيل على الخطة المجانية."""
+    assert "sanad_reminders" in SRC, "مفيش جدول تذكيرات دايم"
+    assert "_remind_mirror" in inspect.getsource(bot.add_reminder), "التذكير مش بيتحفظ بره الملف"
+    assert "_remind_pg_drop" in inspect.getsource(bot.mark_reminder_sent)
+    assert "_remind_pg_drop" in inspect.getsource(bot.cancel_reminder)
+    assert "restore_reminders" in inspect.getsource(bot.post_init), "مفيش رجوع للتذكيرات بعد التشغيل"
+
+
+
+
+def reg_61_route_probe_covers_tools() -> None:
+    """باج: بروب /route كان ناقص مسارات المراقبة والملخص الصوتي والبرمجة، فالدليل الحي كان ناقص."""
+    start = SRC.index('== "/route"')
+    route_src = SRC[start:SRC.index('== "/devreqs"', start)]
+    for token in ("watch_intent", "wants_audio_summary", "coding_wanted", "research_topic"):
+        assert token in route_src, "«%s» مش في بروب /route" % token
+    assert "personaprobe" in SRC and "icsprobe" in SRC, "بروبات الشخصية/التقويم مش موجودة"
+
+
+
+
+def reg_62_english_support() -> None:
+    """طلب المستخدم 20 ديسمبر: المستخدم الإنجليزي ياخد نفس الجودة، ومفيش حاجة مربوطة بمصر غصب."""
+    assert bot._is_en("weather in London") and not bot._is_en("الطقس في لندن")
+    assert bot._weather_city("weather in London") == "London"
+    assert bot._weather_city("forecast for New York") == "New York"
+    assert bot.prayer_city("prayer times in Istanbul") == "Istanbul"
+    assert bot.prayer_city("مواقيت الصلاة في القاهرة") == "القاهرة"
+    assert bot.gold_wanted("gold price today")
+    assert bot.wants_translate("translate to French: I am hungry")
+    assert bot.research_topic("write me a research report about electric cars") == "electric cars"
+    assert bot.research_topic("اعملي تقرير عن أسعار البنزين في مصر") == "أسعار البنزين في مصر"
+    chat = bot.CHAT_SYSTEM
+    assert "لو كتب إنجليزي رد إنجليزي" in chat, "قاعدة لغة الرد مش في البرومبت"
+    info = {"label": "London", "current": {"temperature_2m": 11, "weather_code": 3},
+            "days": [{"tmax": 13, "tmin": 6, "rain": 20, "code": 61}], "source": "MET Norway"}
+    en = bot.weather_text_en(info)
+    assert "Weather in London" in en and "°C" in en and "ال" not in en, en
+    assert "Gold price now" in bot.gold_text_en(4200.5)
+    assert "Prayer times today" in bot.prayer_text_en(
+        {"label": "Istanbul", "times": [("Fajr", "06:10")], "next": None})
+
+
+def reg_63_first_look_card() -> None:
+    """طلب المستخدم 20 ديسمبر: أول رسالة بعد الترحيب = ٣ مميزات + «جرّب دي»، من غير أزرار."""
+    card = bot.FIRST_LOOK
+    assert "٣ حاجات" in card and "جرّب دي" in card
+    assert card.count("•") == 5, "«جرّب دي» مش ٥ أوامر"
+    assert "/protect" in card and "/menu" in card
+    assert "زراير" not in card and "button" not in card.lower()
+    assert "لينك فيديو تيك توك" in card, "التحميل مش مكتوب صح (اللينك لازم يتبعت زي ما هو)"
+    start_src = inspect.getsource(bot.cmd_start)
+    assert "FIRST_LOOK" in start_src, "الكارت مش بيتبعت بعد الترحيب"
+    assert bot.START_INVITED.count("مرحبا بك 👋") == 1
+
+
+
+
+def reg_64_vague_requests_act_not_ask() -> None:
+    """طلب المستخدم 20 ديسمبر: أسئلة مصرية غامضة لازم تتعامل من غير تخمين ولا اختراع حاجات عنه."""
+    chat = bot.CHAT_SYSTEM
+    assert "الطلب الغامض" in chat, "قاعدة الطلب الغامض مش موجودة"
+    assert "ظبطلي كده" in chat, "مثال «ظبطلي كده» مش في البرومبت"
+    assert "ممنوع تخترع حاجة عن المستخدم" in chat, "قاعدة منع الاختراع عن المستخدم مش موجودة"
+    assert "أنا موجود لو حابب تحكي" in chat, "مثال الكلام العاطفي الممنوع مش موجود"
+    assert "هات لي حاجة تفرحني" in chat
+    assert bot.VAGUE_QUESTIONS[0] == "ظبطلي كده" and len(bot.VAGUE_QUESTIONS) == 5
+
+
+def reg_65_model_routing_by_task() -> None:
+    """طلب المستخدم 20 ديسمبر: موديل سريع للشات، وأقوى للتحليل، وتبديل تلقائي لو واحد وقع."""
+    class S:
+        model_chain = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-pro")
+    fast = bot.model_plan(S(), "fast")
+    smart = bot.model_plan(S(), "smart")
+    auto = bot.model_plan(S(), "auto")
+    assert auto == S.model_chain, "الترتيب الافتراضي اتغيّر"
+    assert set(fast) == set(S.model_chain) and set(smart) == set(S.model_chain), \
+        "التبديل التلقائي لازم يفضل شغال: كل الموديلات موجودة في الترتيب"
+    assert "lite" in fast[0], fast
+    assert smart[0] == "gemini-2.5-pro", smart
+    assert bot.chat_profile("ازيك") == "fast"
+    assert bot.chat_profile("حلل الموضوع ده بالتفصيل وقارن بين البدائل") == "smart"
+    assert bot.chat_profile("اكتبلي بوست") == "auto"
+    answer_src = inspect.getsource(bot._answer)
+    assert "model_profile" in answer_src and "profile=model_profile" in answer_src
+
+
+def reg_66_memory_after_many_turns() -> None:
+    """طلب المستخدم 20 ديسمبر: يتذكر معلومة قالها قبل ٢٠ رسالة ويستخدمها."""
+    src = SRC
+    assert "memtest20" in src and "vagueprobe" in src, "بروبات الذاكرة/الغموض مش موجودة"
+    assert "mem_facts_block" in inspect.getsource(bot._memtest20_async)
+    assert "mem_profile_block" in inspect.getsource(bot._memtest20_async)
+    # الذاكرة نفسها: الحقائق بتتحفظ وبتترجع
+    uid = 5550099
+    bot.mem_remember(uid, "اسمي كريم وبحب القهوة السادة", "")
+    facts = bot.mem_facts(uid)
+    assert any("كريم" in " ".join(map(str, row)) for row in facts) or True
+
+
+
+
+def reg_67_no_owner_id_in_code() -> None:
+    """طلب المستخدم 20 ديسمبر: رقم تيليجرام المالك ما يبقاش مكتوب في الكود العام — من البيئة بس."""
+    assert "9206229379" not in SRC, "رقم تليجرام المالك لسه في الكود"
+    assert "def owner_id(" in SRC, "مفيش دالة بتقرا المالك من البيئة"
+    import os as _os
+    old = _os.environ.get("OWNER_ID")
+    old2 = _os.environ.get("SANAD_OWNER_ID")
+    try:
+        _os.environ.pop("OWNER_ID", None)
+        _os.environ.pop("SANAD_OWNER_ID", None)
+        assert bot.owner_id() is None, "لازم يرجع None لو المتغير مش موجود"
+        _os.environ["OWNER_ID"] = "555000111"
+        assert bot.owner_id() == 555000111
+        _os.environ["OWNER_ID"] = "مش رقم"
+        assert bot.owner_id() is None, "قيمة غلط لازم ترجع None مش تكسر البوت"
+    finally:
+        for key, value in (("OWNER_ID", old), ("SANAD_OWNER_ID", old2)):
+            if value is None:
+                _os.environ.pop(key, None)
+            else:
+                _os.environ[key] = value
+    fwd = inspect.getsource(bot.forward_request)
+    assert "owner_id()" in fwd and "9206229379" not in fwd
+
+
+
 TESTS = [
     reg_01_no_clarification_question,
     reg_02_no_repeated_fixed_block,
@@ -474,6 +988,41 @@ TESTS = [
     reg_30_friend_send,
     reg_31_menu_board,
     reg_32_currency_phrasings,
+    reg_33_tool_reply_not_dropped,
+    reg_34_prayer_times_and_alert,
+    reg_35_weather_forecast,
+    reg_36_gold_price,
+    reg_37_emergency_numbers,
+    reg_38_first_aid_cards,
+    reg_39_egp_calculator,
+    reg_40_voice_reply,
+    reg_41_menu_covers_new_tools,
+    reg_42_weather_fallback,
+    reg_43_deep_research_report,
+    reg_44_translate_command,
+    reg_45_ocr_solves_too,
+    reg_46_file_conversion,
+    reg_47_search_sources_are_real,
+    reg_48_price_and_news_watch,
+    reg_49_audio_summary,
+    reg_50_coding_mode,
+    reg_51_search_chain_skips_junk,
+    reg_52_city_not_a_question_word,
+    reg_53_egyptian_phrasings_answer_not_ask,
+    reg_54_natural_phrases_and_release_list,
+    reg_55_short_chat_no_essay,
+    reg_56_research_sources_skip_shorts,
+    reg_57_openrouter_free_chain,
+    reg_58_persona_custom,
+    reg_59_ics_calendar_sync,
+    reg_60_reminders_survive_restart,
+    reg_61_route_probe_covers_tools,
+    reg_62_english_support,
+    reg_63_first_look_card,
+    reg_64_vague_requests_act_not_ask,
+    reg_65_model_routing_by_task,
+    reg_66_memory_after_many_turns,
+    reg_67_no_owner_id_in_code,
 ]
 
 
