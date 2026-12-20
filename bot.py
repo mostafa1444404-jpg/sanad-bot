@@ -329,6 +329,12 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاح�
 - النبرة: واثقة، مختصرة، دافية. الدلع المكرر ممنوع: «حبيب قلبي» و«يا صاحبي» و«يا بطل» و«ولا تزعل نفسك» ما تتكررش في نفس الرد ولا في ردود ورا بعض. جملة دافية واحدة لما الموقف يستاهل، وبعدها كلام مباشر.
 - ممنوع توعد بحاجة مش هتعملها، وممنوع تعتذر من غير سبب واضح. لو مش قادر، قول السبب في سطر.
 - لو الرسالة مش واضحة: سؤال واحد قصير ومحدد («عايز أعدّل الصورة اللي بعتها قبل كده؟»)، مش كلام عام ولا تخمين.
+- الطلب الغامض من غير تفاصيل: نفّذ أسرع حاجة مفيدة بدل ما تسأل وتستنى. اقترح ٢-٣ حاجات محددة في سطر واحد، أو اعمل حاجة صغيرة على طول (نكتة قصيرة، فكرة، خطوة واحدة تتعمل دلوقتي) وبعدها سؤال واحد.
+  • «ظبطلي كده» → «أظبط إيه: صورة، نص، ولا تنظيم يومك؟ قولي الكلمة وأنا أبدأ.»
+  • «هات لي حاجة تفرحني» → اعمل حاجة فعلًا: نكتة قصيرة أو معلومة حلوة حقيقية، من غير كلام عاطفي.
+  • «شوفلي موضوع كده» → اقترح ٣ مواضيع محددة في سطر، أو اشرح فكرة واحدة صغيرة على طول.
+- ممنوع تخترع حاجة عن المستخدم (إنه عدّى مواقف صعبة، إنه حصل له حاجة، إنه قال كلام قبل كده) وممنوع تعميمات عن «الكل». لو مش عارف حاجة عنه، ما تتكلمش عنها.
+- ممنوع الكلام العاطفي الفاضي («أنا موجود لو حابب تحكي»، «افتكر إنك أقوى»). لو الموقف محتاج دعم، جملة واحدة حقيقية وبعدها حاجة تتعمل.
 - متفترضش إن المستخدم بعت حاجة (صورة/ملف/رسالة) إلا لو فعلًا مبعوتة في الرسالة الحالية. لو مش موجودة، قول اللي ناقص في سطر.
 - الأساس: نفّذ، ما توصفش. ممنوع تقول «هعمل» أو «ممكن نعمل» أو تشرح إزاي تعملها — اعملها في نفس الرد وسلّمها.
 - الشات العادي (سؤال قصير أو رأي أو كلام): ٣ أسطر قصيرة بالكتير. ممنوع عناوين، ممنوع «س١/س٢/ج١»،
@@ -2285,10 +2291,47 @@ async def _cloudflare_any(client, settings, system, history, user_text, max_toke
     return text.strip(), 0
 
 
+SMART_HINTS = ("flash", "pro", "sonnet", "gpt-4", "gpt-5", "large", "70b", "120b")
+
+
+def model_plan(settings: Settings, profile: str = "auto") -> tuple[str, ...]:
+    """ترتيب الموديلات حسب المهمة: «fast» للشات القصير، «smart» للتحليل والتقارير، «auto» زي الإعدادات.
+
+    الترتيب بيفضل فيه كل الموديلات (عشان التبديل التلقائي لو واحد وقع)، بس اللي يناسب المهمة بيبقى الأول.
+    """
+    chain = tuple(settings.model_chain or ())
+    if not chain or profile == "auto":
+        return chain
+    def score(name: str) -> int:
+        low = name.casefold()
+        weight = sum(1 for hint in SMART_HINTS if hint in low)
+        # «mini» في «gemini» مش موديل صغير — بنقيس على الشرطة عشان منغلطش
+        if "-lite" in low or "-mini" in low or low.endswith("mini"):
+            weight -= 2
+        return weight
+    if profile == "smart":
+        return tuple(sorted(chain, key=score, reverse=True))
+    if profile == "fast":
+        return tuple(sorted(chain, key=score))
+    return chain
+
+
+def chat_profile(text: str, deliberate: bool = False) -> str:
+    """المهمة دي محتاجة موديل سريع ولا أقوى؟"""
+    if deliberate:
+        return "smart"
+    text = text or ""
+    if len(text) > 600 or _deep_question(text):
+        return "smart"
+    if _short_chat(text):
+        return "fast"
+    return "auto"
+
+
 async def chat(settings: Settings, system: str, history: list[tuple[str, str]],
                user_text: str, attachments: list[Attachment] | None = None,
                max_tokens: int = 700, deliberate: bool = False,
-               on_delta=None) -> Reply:
+               on_delta=None, profile: str = "auto") -> Reply:
     """يبعت الرسالة لسلسلة المزوّدين ويرجع أول رد ناجح.
 
     on_delta: لو اتبعت، الرد بيتكتب للمستخدم وهو بيتولّد بدل ما يستنى كله.
@@ -2327,11 +2370,11 @@ async def chat(settings: Settings, system: str, history: list[tuple[str, str]],
                 raise LLMError("cloudflare unavailable") from None
 
         contents = _gemini_contents(history, user_text, attachments)
-        for model in settings.model_chain:
+        for model in model_plan(settings, profile):
             try:
                 text, tokens = await _gemini_any(client, settings, model, system, contents,
                                                  max_tokens, deliberate, on_delta)
-                log.info("gemini/%s ok (%s tokens)", model, tokens)
+                log.info("gemini/%s ok (%s tokens) profile=%s", model, tokens, profile)
                 return Reply(text=text, provider="gemini", model=model, tokens=tokens, errors=errors)
             except RateLimited as exc:
                 log.warning("gemini/%s rate limited", model)
@@ -4175,7 +4218,8 @@ async def _maybe_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE,
 async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: str,
                   prompt: str, attachments: list[Attachment] | None = None,
                   max_tokens: int = 400, remember: str | None = None,
-                  suffix: str = "", mode: str = "chat", deliberate: bool = False) -> str | None:
+                  suffix: str = "", mode: str = "chat", deliberate: bool = False,
+                  model_profile: str = "auto") -> str | None:
     """القلب المشترك: يبعت للموديل، يحفظ في الذاكرة، ويرد على المستخدم."""
     settings = _settings(context)
     message = update.effective_message
@@ -4240,7 +4284,8 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     async def _chat_call():
         return await chat(settings, system, convo, prompt,
                           attachments=attachments, max_tokens=max_tokens, deliberate=deliberate,
-                          on_delta=_on_delta if live is not None else None)
+                          on_delta=_on_delta if live is not None else None,
+                          profile=model_profile)
 
     try:
         try:
@@ -7129,10 +7174,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if _needs_search(text):
             await _with_progress(message,"بدور على مصادر وبراجع اللي لقيته…",lambda: _handle_search_chat(update,context,text))
             return
+        _deep = _deep_question(text)
         await _answer(
             update, context,
             chat_system(user_name=user.first_name, mode=get_persona(user.id), extra=persona_style(user.id)),
-            text, max_tokens=1800 if _deep_question(text) else 340, deliberate=_deep_question(text),
+            text, max_tokens=1800 if _deep else 340, deliberate=_deep,
+            model_profile=chat_profile(text, _deep),
         )
 
 
@@ -11100,6 +11147,68 @@ async def _deep_research(update: Update, context: ContextTypes.DEFAULT_TYPE, top
     bump(user.id, "msgs")
 
 
+VAGUE_QUESTIONS = ("ظبطلي كده", "هات لي حاجة تفرحني",
+                  "عايز أعمل حاجة في حياتي ومش عارف أبدأ منين",
+                  "الدنيا بقت صعبة صح؟", "شوفلي موضوع كده وخليني أفهمه")
+
+
+async def _vague_probe_async() -> str:
+    """بيسأل ٥ أسئلة مصرية غامضة بنفس مسار الشات الحقيقي ويرجّع الردود."""
+    settings = _SETTINGS
+    if settings is None:
+        return "not_ready"
+    out = []
+    for question in VAGUE_QUESTIONS:
+        try:
+            reply = await chat(settings, chat_system(), [], question, max_tokens=200,
+                               profile=chat_profile(question))
+            body = _chat_trim(_plain(reply.text)) if _short_chat(question) else _plain(reply.text)
+            out.append("%s => %s" % (question, body.replace("\n", " ⏎ ")[:220]))
+        except Exception as exc:  # noqa: BLE001
+            out.append("%s => error=%s" % (question, type(exc).__name__))
+    return "\n".join(out)
+
+
+async def _memtest20_async() -> str:
+    """معلومة عن المستخدم، وبعدها ٢٠ رسالة عادية، وبعدين سؤال عليها — اختبار ذاكرة حقيقي."""
+    settings = _SETTINGS
+    if settings is None:
+        return "not_ready"
+    uid = 5550021
+    try:
+        clear_history(uid)
+    except Exception:  # noqa: BLE001
+        pass
+    seed = "اسمي كريم وبحب القهوة السادة وشغال مبرمج بايثون"
+    await chat(settings, chat_system(), [], seed, max_tokens=120)
+    try:
+        await asyncio.to_thread(mem_remember, uid, seed, "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_MEMTEST20 remember_failed %s", type(exc).__name__)
+    filler = ("تمام", "ماشي", "طيب", "إيه الأخبار", "الدنيا حلوة النهاردة", "شكرًا",
+              "لأ مفيش", "أيوه", "طيب وبعدين", "همم")
+    for i in range(20):
+        turn = filler[i % len(filler)]
+        await chat(settings, chat_system(), [], turn, max_tokens=40)
+        try:
+            await asyncio.to_thread(mem_remember, uid, turn, "")
+        except Exception:  # noqa: BLE001
+            continue
+    question = "اسمي إيه وبحب أشرب إيه واشتغل إيه؟"
+    facts = await asyncio.to_thread(mem_facts, uid)
+    _turns, profile_text = await asyncio.to_thread(mem_recall, uid, 30)
+    system = chat_system()
+    if profile_text:
+        system += mem_profile_block(profile_text)
+    if facts:
+        system += mem_facts_block(facts)
+    reply = await chat(settings, system, [], question, max_tokens=200, profile="fast")
+    body = _plain(reply.text).replace("\n", " ⏎ ")
+    hit = sum(1 for word in ("كريم", "القهوة", "مبرمج") if word in body)
+    return "memtest20 hits=%d/3 facts=%d profile_chars=%d answer=%s" % (
+        hit, len(facts or []), len(profile_text or ""), body[:220])
+
+
 async def _research_probe(topic: str) -> bytes:
     """فحص حي للبحث العميق على السيرفر: بحث + تقرير + ملف وورد، بدون تيليجرام."""
     settings = load()
@@ -14001,6 +14110,48 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body_out)))
             self.end_headers()
             self.wfile.write(body_out)
+            return
+
+        if path.rstrip("/") == "/memtest20":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                out = asyncio.run(_memtest20_async()).encode("utf-8")
+            except Exception as exc:  # noqa: BLE001
+                out = ("memtest20_error=%s" % type(exc).__name__).encode("utf-8")
+            log.info("SANAD_MEMTEST20 bytes=%d", len(out))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
+        if path.rstrip("/") == "/vagueprobe":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                out = asyncio.run(_vague_probe_async()).encode("utf-8")
+            except Exception as exc:  # noqa: BLE001
+                out = ("vagueprobe_error=%s" % type(exc).__name__).encode("utf-8")
+            log.info("SANAD_VAGUEPROBE bytes=%d", len(out))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
             return
 
         if path.rstrip("/") == "/personaprobe":
