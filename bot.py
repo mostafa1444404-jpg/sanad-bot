@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import (BadRequest, Conflict, Forbidden, NetworkError, RetryAfter,
                             TelegramError, TimedOut)
@@ -4755,8 +4755,11 @@ async def cmd_delmember(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _send(message, "اتشال من السند، ومش هيترد عليه تاني." if done else "الرقم ده مش عضو أصلاً.")
 
 
-VIDEO_HOSTS = ("tiktok.com", "youtube.com", "youtu.be", "facebook.com", "fb.watch",
-               "instagram.com", "instagr.am")
+VIDEO_HOSTS = ("tiktok.com", "vt.tiktok.com", "vm.tiktok.com", "youtube.com", "youtu.be",
+               "youtube-nocookie.com", "facebook.com", "fb.watch", "instagram.com", "instagr.am",
+               "x.com", "twitter.com", "t.co", "pinterest.com", "pin.it", "snapchat.com",
+               "reddit.com", "vimeo.com", "dailymotion.com", "twitch.tv", "threads.net",
+               "tumblr.com", "linkedin.com")
 VIDEO_MAX_BYTES = 50 * 1024 * 1024
 VIDEO_MAX_SECONDS = 15 * 60
 VIDEO_TIMEOUT = 180
@@ -4779,103 +4782,332 @@ def _is_youtube_link(url: str) -> bool:
     return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
 
 
-async def _fetch_video(url: str, client_hint: str = "") -> tuple[str, str] | tuple[None, str]:
-    """بينزّل فيديو واحد بس، بحد أقصى للحجم والمدة ووقت صارم. بيرجّع (مسار، عنوان)."""
-    tmpdir = tempfile.mkdtemp(prefix="sanad-dl-")
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "--no-playlist", "--no-warnings", "--quiet",
-        "--max-filesize", str(VIDEO_MAX_BYTES),
-        "--match-filter", f"duration < {VIDEO_MAX_SECONDS}",
-        "--socket-timeout", "20",
-        "--retries", "1",
-        "--print", "after_move:filepath",
-        "--print", "after_move:title",
-        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-        "-o", os.path.join(tmpdir, "%(id)s.%(ext)s"),
-        url,
-    ]
-    if client_hint:
-        cmd = cmd[:1] + ["-m", "yt_dlp"] + cmd[3:]
-        cmd = [c for c in cmd]
-        cmd = cmd[:-1] + ["--extractor-args", f"youtube:player_client={client_hint}", url]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=VIDEO_TIMEOUT)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except (ProcessLookupError, AttributeError):
-            pass
-        log.info("SANAD_VIDEO timeout")
-        return None, "timeout"
-    if proc.returncode != 0:
-        text = (err or b"").decode("utf-8", "ignore").lower()
-        log.info("SANAD_VIDEO failed code=%s err=%s", proc.returncode,
-                 (err or b"")[:160].decode("utf-8", "ignore").replace("\n", " "))
-        if "sign in to confirm" in text or "not a bot" in text or "bot" in text:
-            return None, "botcheck"
-        if "file is larger than max-filesize" in text or "larger than" in text:
-            return None, "too_big"
-        if "private" in text or "unavailable" in text or "removed" in text:
-            return None, "unavailable"
-        return None, "refused"
-    lines = [ln.strip() for ln in (out or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
-    if not lines:
-        log.info("SANAD_VIDEO no output")
-        return None, "no_output"
-    path = lines[0]
-    title = lines[1] if len(lines) > 1 else ""
-    if not os.path.exists(path) or os.path.getsize(path) > VIDEO_MAX_BYTES:
-        log.info("SANAD_VIDEO missing or too big")
-        return None, "too_big"
-    return path, title
+DL_AUDIO_HINTS = ("صوت بس", "صوت فقط", "mp3", "ام بي ثري", "من غير صورة", "نزّل الصوت", "نزل الصوت",
+                  "الاغنية بس", "الأغنية بس", "audio only", "extract audio")
+DL_BEST_HINTS = ("أعلى جودة", "اعلى جودة", "أفضل جودة", "افضل جودة", "بأعلى جودة", "highest")
+DL_QUALITY_STEPS = (1080, 720, 480, 360)
+
+
+def _dl_quality(text: str) -> int | None:
+    """الجودة المطلوبة من الكلام: «نزّل 720» أو «جودة 480». مفيش طلب → None."""
+    low = (text or "").lower()
+    m = re.search(r"(?:جودة|بجودة|نزّل|نزل|حمّل|حمل|quality)\D{0,6}(2160|1440|1080|720|480|360)", low)
+    if not m:
+        m = re.search(r"\b(2160|1440|1080|720|480|360)\s*p\b", low)
+    return int(m.group(1)) if m else None
+
+
+def _dl_audio(text: str) -> bool:
+    low = (text or "").lower()
+    return any(h in low for h in DL_AUDIO_HINTS)
 
 
 VIDEO_FAIL_LINES = {
     "botcheck": ("يوتيوب/المنصة بتشوف سيرفر البوت كبوت وبتطلب تسجيل دخول، فالتنزيل من هنا مقفول. "
-                 "نزّل الفيديو من تطبيق المنصة على تليفونك. ولو عايز الأغنية اللي جواه، ابعتلي اللينك "
-                 "وأنا أطلعلك اسمها وروابطها الرسمية."),
+                 "نزّل الفيديو من تطبيق المنصة على تليفونك."),
     "timeout": "التنزيل خد وقت أطول من المسموح ووقف. جرّب فيديو أقصر، أو جرّب تاني بعد شوية.",
-    "too_big": "الفيديو أكبر من الحد المسموح (تيليجرام بيقبل لحد ٥٠ ميجا من البوت). جرّب فيديو أقصر.",
+    "too_big": "الفيديو أكبر من حد تيليجرام (٥٠ ميجا) حتى بأصغر جودة. جرّب فيديو أقصر.",
     "unavailable": "الفيديو ده مش متاح (خاص، أو اتحذف، أو محظور في بلد السيرفر). جرّب لينك تاني.",
     "no_output": "المنصة ردّت بس مفيش ملف خرج. جرّب لينك تاني.",
     "refused": "المنصة رفضت التنزيل من سيرفر البوت. جرّب لينك تاني، أو نزّله من تطبيق المنصة نفسه.",
 }
 
+DL_TICKET_TTL = 600          # الأزرار تنتهي بعد ١٠ دقايق
+_dl_tickets: dict[str, dict] = {}
+_dl_lock = threading.Lock()
 
-async def _deliver_video(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
-    """بينزّل الفيديو ويبعته — نفس المسار للأمر /dl وللينك اللي المالك بيبعته لوحده."""
-    message = update.effective_message
-    await _typing(context, message.chat_id)
+DL_IMAGE_HOSTS = ("instagram.com", "instagr.am", "pinterest.com", "pin.it", "x.com", "twitter.com",
+                  "facebook.com", "threads.net")
+
+
+def _dl_new_ticket(url: str) -> str:
+    token = secrets.token_hex(5)
+    now = time.time()
+    with _dl_lock:
+        for key in [k for k, v in _dl_tickets.items() if now - v["ts"] > DL_TICKET_TTL]:
+            _dl_tickets.pop(key, None)
+        _dl_tickets[token] = {"url": url, "ts": now, "used": False}
+    return token
+
+
+def _dl_take(token: str) -> dict | None:
+    """ياخد التذكرة مرة واحدة بس. منتهية أو مستعملة → None."""
+    with _dl_lock:
+        row = _dl_tickets.get(token)
+        if not row:
+            return None
+        if row["used"] or time.time() - row["ts"] > DL_TICKET_TTL:
+            _dl_tickets.pop(token, None)
+            return None
+        row["used"] = True
+        return dict(row)
+
+
+def _dl_host(url: str) -> str:
+    return urlparse(url).netloc.replace("www.", "").lower()
+
+
+def _dl_has_images(url: str) -> bool:
+    host = _dl_host(url)
+    return any(host == h or host.endswith("." + h) for h in DL_IMAGE_HOSTS)
+
+
+def _dl_buttons(token: str, with_images: bool) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton("🎬 فيديو", callback_data="dlv|" + token),
+             InlineKeyboardButton("🎵 صوت MP3", callback_data="dla|" + token)]]
+    if with_images:
+        rows[0].append(InlineKeyboardButton("🖼️ صور", callback_data="dli|" + token))
+    rows.append([InlineKeyboardButton("✖️ إلغاء", callback_data="dlx|" + token)])
+    return InlineKeyboardMarkup(rows)
+
+
+def _dl_quality_buttons(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("أعلى جودة", callback_data="dlq|%s|0" % token),
+         InlineKeyboardButton("720p", callback_data="dlq|%s|720" % token)],
+        [InlineKeyboardButton("480p", callback_data="dlq|%s|480" % token),
+         InlineKeyboardButton("أصغر حجم", callback_data="dlq|%s|360" % token)],
+        [InlineKeyboardButton("✖️ إلغاء", callback_data="dlx|" + token)],
+    ])
+
+
+async def _dl_menu(message, url: str) -> None:
+    """سطر قصير + أزرار. مفيش تنزيل قبل ما يختار."""
+    token = _dl_new_ticket(url)
+    host = _dl_host(url)
+    await _send(message, "اللينك من %s. عايز إيه؟" % (host or "الموقع"),
+                reply_markup=_dl_buttons(token, _dl_has_images(url)))
+
+
+async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None = None,
+                       client_hint: str = "") -> tuple[str, str] | tuple[None, str]:
+    """بينزّل فيديو أو صوت واحد بس. بيرجّع (مسار، عنوان) أو (None، سبب)."""
+    tmpdir = tempfile.mkdtemp(prefix="sanad-dl-")
+    if audio:
+        fmt = "bestaudio/best"
+    elif max_height:
+        fmt = "bv*[height<=%d]+ba/b[height<=%d]/bv*+ba/b" % (max_height, max_height)
+    else:
+        fmt = "bv*+ba/b"
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist", "--no-warnings", "--quiet", "--no-progress",
+        "--socket-timeout", "20", "--retries", "1",
+        "--print", "after_move:filepath",
+        "--print", "after_move:title",
+        "-f", fmt,
+        "-o", os.path.join(tmpdir, "%(title).120B.%(ext)s"),
+        url,
+    ]
+    if audio:
+        cmd[4:4] = ["-x", "--audio-format", "mp3", "--audio-quality", "5"]
+    else:
+        cmd[4:4] = ["--merge-output-format", "mp4"]
+    if client_hint == "android":
+        cmd[4:4] = ["--extractor-args", "youtube:player_client=android,web_safari"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=VIDEO_TIMEOUT)
+    except asyncio.TimeoutError:
+        log.info("SANAD_VIDEO timeout")
+        return None, "timeout"
+    text = (out or b"").decode("utf-8", "ignore").strip().splitlines()
+    errtext = (err or b"").decode("utf-8", "ignore").lower()
+    if proc.returncode != 0:
+        reason = "refused"
+        if "sign in" in errtext or "bot" in errtext or "cookies" in errtext:
+            reason = "botcheck"
+        elif "private" in errtext or "unavailable" in errtext or "not available" in errtext:
+            reason = "unavailable"
+        elif "timed out" in errtext:
+            reason = "timeout"
+        log.info("SANAD_VIDEO failed code=%s reason=%s", proc.returncode, reason)
+        return None, reason
+    if len(text) < 2:
+        log.info("SANAD_VIDEO no output")
+        return None, "no_output"
+    path = text[0].strip()
+    title = text[1].strip() if len(text) > 1 else ""
+    if not os.path.exists(path):
+        found = [str(p) for p in Path(tmpdir).glob("*") if p.is_file()]
+        if not found:
+            log.info("SANAD_VIDEO missing")
+            return None, "no_output"
+        path = found[0]
+    if os.path.getsize(path) > VIDEO_MAX_BYTES:
+        log.info("SANAD_VIDEO too big bytes=%d", os.path.getsize(path))
+        return None, "too_big"
+    return path, title
+
+
+async def _dl_send_video(message, url: str, want_q: int | None) -> None:
+    """بينزّل الفيديو بأعلى جودة تناسب ٥٠ ميجا، ويقول للعميل لو قلّل الجودة."""
     started = time.perf_counter()
-    got = await _fetch_video(url)
+    steps: list[int | None] = [want_q] if want_q else [None]
+    steps += [h for h in DL_QUALITY_STEPS if want_q is None or h < want_q]
+    last = "refused"
+    for idx, height in enumerate(steps):
+        got = await _fetch_media(url, max_height=height)
+        path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
+        if not path and extra in ("botcheck", "refused") and idx == 0:
+            got = await _fetch_media(url, max_height=height, client_hint="android")
+            path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
+        if path:
+            title = extra or "فيديو"
+            note = ""
+            if want_q and height and height < want_q:
+                note = "نزّلته %dp بدل %dp عشان الحجم." % (height, want_q)
+            elif idx > 0:
+                note = "نزّلته %dp عشان الحجم يعدّي حد تيليجرام (٥٠ ميجا)." % (height or 360)
+            try:
+                size = os.path.getsize(path)
+                with open(path, "rb") as fh:
+                    await message.reply_video(
+                        video=InputFile(fh, filename=(title[:90] or "video") + ".mp4"),
+                        caption=((title[:170] + "\n\n" + note).strip() if note else title[:200]))
+                log.info("SANAD_VIDEO sent bytes=%d height=%s ms=%d", size, height or "best",
+                         int((time.perf_counter() - started) * 1000))
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_VIDEO send failed: %s", type(exc).__name__)
+                await _send(message, "نزّلت الفيديو بس مش قادر أبعته. جرّب تاني.")
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            return
+        last = extra
+        if extra != "too_big":
+            break
+    log.info("SANAD_VIDEO told_user reason=%s", last)
+    await _send(message, VIDEO_FAIL_LINES.get(last, VIDEO_FAIL_LINES["refused"]))
+
+
+async def _dl_send_audio(message, url: str) -> None:
+    started = time.perf_counter()
+    got = await _fetch_media(url, audio=True)
     path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
-    if not path and extra == "botcheck":
-        # المحاولة التانية بعميل أندرويد — بيعدّي حجب البوت في أغلب الحالات
-        log.info("SANAD_VIDEO retry client=android")
-        got = await _fetch_video(url, client_hint="android")
+    if not path and extra in ("botcheck", "refused"):
+        got = await _fetch_media(url, audio=True, client_hint="android")
         path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
     if not path:
-        line = VIDEO_FAIL_LINES.get(extra, VIDEO_FAIL_LINES["refused"])
-        log.info("SANAD_VIDEO told_user reason=%s", extra)
-        await _send(message, line)
+        await _send(message, VIDEO_FAIL_LINES.get(extra, VIDEO_FAIL_LINES["refused"]))
         return
-    title = extra
+    title = extra or "صوت"
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as fh:
-            await message.reply_video(video=fh, caption=(title or "")[:200])
-        log.info("SANAD_VIDEO sent bytes=%d ms=%d", size, int((time.perf_counter() - started) * 1000))
+            await message.reply_audio(audio=InputFile(fh, filename=(title[:90] or "audio") + ".mp3"),
+                                      title=title[:64], caption="الصوت من الفيديو 🎧")
+        log.info("SANAD_AUDIO sent bytes=%d ms=%d", size, int((time.perf_counter() - started) * 1000))
     except Exception as exc:  # noqa: BLE001
-        log.info("SANAD_VIDEO send failed: %s", type(exc).__name__)
-        await _send(message, "نزّلت الفيديو بس مش قادر أبعته. جرّب تاني.")
+        log.info("SANAD_AUDIO send failed: %s", type(exc).__name__)
+        await _send(message, "طلّعت الصوت بس مش قادر أبعته. جرّب تاني.")
     finally:
         try:
             os.remove(path)
         except OSError:
             pass
+
+
+async def _dl_send_images(message, url: str) -> None:
+    tmpdir = tempfile.mkdtemp(prefix="sanad-img-")
+    cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings", "--quiet",
+           "--no-progress", "--socket-timeout", "20", "--retries", "1",
+           "--playlist-end", "10", "-f", "b",
+           "-o", os.path.join(tmpdir, "%(autonumber)02d.%(ext)s"), url]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        await asyncio.wait_for(proc.communicate(), timeout=VIDEO_TIMEOUT)
+    except asyncio.TimeoutError:
+        await _send(message, VIDEO_FAIL_LINES["timeout"])
+        return
+    files = sorted(p for p in Path(tmpdir).glob("*") if p.suffix.lower() in
+                   (".jpg", ".jpeg", ".png", ".webp"))
+    if not files:
+        await _send(message, "اللينك ده مفيهوش صور أقدر أطلّعها. لو فيه فيديو اختار 🎬 فيديو.")
+        return
+    sent = 0
+    for path in files[:10]:
+        try:
+            with open(path, "rb") as fh:
+                await message.reply_photo(photo=InputFile(fh, filename=path.name))
+            sent += 1
+        except Exception as exc:  # noqa: BLE001
+            log.info("SANAD_IMAGES send failed: %s", type(exc).__name__)
+            break
+    log.info("SANAD_IMAGES sent=%d of=%d", sent, len(files))
+    if not sent:
+        await _send(message, "لقيت صور بس مش قادر أبعتها. جرّب تاني.")
+
+
+async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """أزرار التنزيل: فيديو/صوت/صور/جودة/إلغاء — كل ضغطة تتنفذ مرة واحدة بس."""
+    query = update.callback_query
+    if query is None:
+        return
+    parts = (query.data or "").split("|")
+    action = parts[0] if parts else ""
+    token = parts[1] if len(parts) > 1 else ""
+    message = query.message or update.effective_message
+    if action == "dlx":
+        with _dl_lock:
+            _dl_tickets.pop(token, None)
+        try:
+            await query.edit_message_text("اتلغى.")
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    if action == "dlv":
+        row = _dl_take(token)
+        if row is None:
+            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            return
+        await query.answer()
+        try:
+            await query.edit_message_reply_markup(reply_markup=_dl_quality_buttons(token))
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    if action == "dlq":
+        row = _dl_take(token)
+        if row is None:
+            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            return
+        await query.answer()
+        height = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        try:
+            await query.edit_message_text("بنزّل… استنى شوية.")
+        except Exception:  # noqa: BLE001
+            pass
+        await _dl_send_video(message, row["url"], height or None)
+        return
+    if action == "dla":
+        row = _dl_take(token)
+        if row is None:
+            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            return
+        await query.answer()
+        try:
+            await query.edit_message_text("بطّلع الصوت…")
+        except Exception:  # noqa: BLE001
+            pass
+        await _dl_send_audio(message, row["url"])
+        return
+    if action == "dli":
+        row = _dl_take(token)
+        if row is None:
+            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            return
+        await query.answer()
+        try:
+            await query.edit_message_text("بجيب الصور…")
+        except Exception:  # noqa: BLE001
+            pass
+        await _dl_send_images(message, row["url"])
+        return
 
 
 async def cmd_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4887,11 +5119,13 @@ async def cmd_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user = update.effective_user
     message = update.effective_message
     # التنزيل ميزة لكل المستخدمين — مفيش تمييز
-    url = _is_video_link(" ".join(context.args or []))
+    args_text = " ".join(context.args or [])
+    url = _is_video_link(args_text) or first_url(args_text)
     if not url:
-        await _send(message, "ابعت لينك فيديو من تيك توك أو يوتيوب أو فيسبوك أو انستجرام.")
+        await _send(message, "ابعت لينك الفيديو. بيشتغل مع تيك توك ويوتيوب وشورتس وإنستجرام وريلز "
+                             "وفيسبوك وX وتويتر وبينترست وسناب وأي لينك yt-dlp بيدعمه.")
         return
-    await _deliver_video(update, context, url)
+    await _dl_menu(message, url)
 
 
 VIDEO_SONG_HINTS = ("اغنية", "أغنية", "اغنيه", "أغنيه", "الأغنية", "الاغنية", "الاغنيه",
@@ -6063,8 +6297,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if vidsong:
         await _handle_video_song(update, context, vidsong)
     elif vidlink and (_wants_download(text) or _is_youtube_link(vidlink)):
-        # المالك: بينزّل لو طلب تنزيل صريح، أو لو اللينك يوتيوب (مالوش مسار تاني)
-        await _deliver_video(update, context, vidlink)
+        # لينك فيديو: منيو أزرار الأول (فيديو/صوت/صور)، والتنزيل بعد اختياره
+        await _dl_menu(message, vidlink)
     elif social:
         provider, link = social
         labels = {'tiktok':'تيك توك','instagram':'إنستجرام','facebook':'فيسبوك'}
@@ -9093,6 +9327,7 @@ def register(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(group_allow, pattern=r"^gallow:"))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, _file_progress))
     app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION, on_video))
+    app.add_handler(CallbackQueryHandler(on_dl_choice, pattern=r"^dl[vqaix]\|"))
     app.add_handler(CallbackQueryHandler(on_mp3, pattern=r"^mp3:"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, _voice_progress))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
@@ -9387,6 +9622,29 @@ async def _page_probe() -> tuple[int, bytes]:
         "---- END provider=%s model=%s chars=%d ----" % (reply.provider, reply.model, len(body_text)),
     ])
     return 200, out.encode("utf-8")
+
+
+async def _dl_probe(url: str, mode: str, height: int) -> tuple[int, bytes]:
+    """فحص حي للتنزيل على سيرفر Render نفسه: بيقول نجح/فشل والسبب والحجم والاسم."""
+    started = time.perf_counter()
+    if mode == "audio":
+        got = await _fetch_media(url, audio=True)
+    else:
+        got = await _fetch_media(url, max_height=height or None)
+    path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
+    ms = int((time.perf_counter() - started) * 1000)
+    if not path:
+        return 200, ("FAIL reason=%s ms=%d host=%s" % (extra, ms, _dl_host(url))).encode("utf-8")
+    try:
+        size = os.path.getsize(path)
+        name = os.path.basename(path)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return 200, ("OK host=%s ms=%d bytes=%d mode=%s file=%s" % (
+        _dl_host(url), ms, size, mode, name)).encode("utf-8")
 
 
 async def _site_probe(url: str) -> tuple[int, bytes]:
@@ -10034,6 +10292,33 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 return
             body = ("chars=%d\n%s" % (len(START_INVITED), START_INVITED)).encode("utf-8")
             self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path.rstrip("/") == "/dlprobe":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            target = (params.get("url") or [""])[0].strip()
+            mode = (params.get("mode") or ["video"])[0]
+            height = (params.get("h") or [""])[0]
+            if not target:
+                status, body = 400, b"url required"
+            else:
+                try:
+                    status, body = asyncio.run(_dl_probe(target, mode, int(height) if height.isdigit() else 0))
+                except Exception as exc:  # noqa: BLE001
+                    status, body = 200, ("error=%s: %s" % (type(exc).__name__, str(exc)[:160])).encode("utf-8")
+            logging.getLogger("sanad.probe").info("SANAD_DLPROBE %s", body.decode("utf-8", "ignore").replace("\n", " | ")[:300])
+            self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
