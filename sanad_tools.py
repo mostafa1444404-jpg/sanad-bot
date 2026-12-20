@@ -388,16 +388,35 @@ CURRENCY_CODES = {
 def currency_query(text: str) -> tuple[float, str, str] | None:
     """«100 دولار بكام جنيه» -> (100, 'USD', 'EGP'). بيرجّع None لو مش تحويل عملة."""
     raw = _norm(text).lower()
-    if not any(w in raw for w in ("بكام", "بـ", "الى", "إلى", "تحويل", "سعر")):
+    if not any(w in raw for w in ("بكام", "كام", "بـ", "الى", "إلى", "تحويل", "سعر")):
         return None
     found = []
+    seen_codes = set()
     for word in sorted(CURRENCY_CODES, key=len, reverse=True):
         if word in raw:
-            found.append((word, CURRENCY_CODES[word]))
-    if len(found) < 2:
+            code = CURRENCY_CODES[word]
+            if code in seen_codes:
+                continue
+            seen_codes.add(code)
+            found.append((word, code))
+    if not found:
         return None
+    if len(found) == 1:
+        # عملة واحدة في السؤال: الهدف الجنيه المصري، ولو هي هي يبقى الدولار
+        code = found[0][1]
+        amount_m = re.search(r"([\d.]+)", raw)
+        amount = float(amount_m.group(1)) if amount_m else 1.0
+        return amount, code, ("USD" if code == "EGP" else "EGP")
     amount_m = re.search(r"([\d.]+)", raw)
     amount = float(amount_m.group(1)) if amount_m else 1.0
+    # «كام جنيه في الدولار»: العملة اللي بعد «كام» هي الهدف مش المصدر
+    how_many = re.search(r"كام\s+(\S+)", raw)
+    if how_many:
+        wanted = CURRENCY_CODES.get(how_many.group(1))
+        if wanted:
+            source = next((c for _, c in found if c != wanted), None)
+            if source:
+                return amount, source, wanted
     # ترتيب الظهور في الرسالة هو اتجاه التحويل
     first = min(found, key=lambda x: raw.index(x[0]))
     second = max(found, key=lambda x: raw.index(x[0]))
