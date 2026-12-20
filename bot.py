@@ -3509,6 +3509,46 @@ def _title_only(query: str) -> str:
     return re.sub(r"\s+", " ", out).strip(" -–—.,")
 
 
+_AR2LAT = {
+    "ا": "a", "أ": "a", "إ": "a", "آ": "a", "ب": "b", "ت": "t", "ث": "th", "ج": "j",
+    "ح": "h", "خ": "kh", "د": "d", "ذ": "dh", "ر": "r", "ز": "z", "س": "s", "ش": "sh",
+    "ص": "s", "ض": "d", "ط": "t", "ظ": "z", "ع": "a", "غ": "gh", "ف": "f", "ق": "q",
+    "ك": "k", "ل": "l", "م": "m", "ن": "n", "ه": "h", "ة": "a", "و": "w", "ؤ": "w",
+    "ي": "y", "ى": "a", "ئ": "y", "ء": "",
+}
+
+
+def _skeleton(text: str) -> str:
+    """هيكل الكلمة من الحروف الساكنة: «تملي معاك» و«Tamly Maak» يبقوا نفس الهيكل.
+
+    ده اللي بيخلي البحث العربي يلاقي العنوان المكتوب لاتيني (ترانسليتريشن).
+    """
+    t = re.sub(r"[\u064b-\u0652\u0640]", "", (text or "").lower())
+    out = []
+    for ch in t:
+        if ch in _AR2LAT:
+            out.append(_AR2LAT[ch])
+        elif ch.isalpha():
+            out.append(ch)
+        elif ch.isspace():
+            out.append(" ")
+    joined = re.sub(r"[aeiouy']", "", "".join(out))
+    return re.sub(r"\s+", " ", joined).strip()
+
+
+def _skeleton_hits(words: list, hay: str) -> float:
+    """كام كلمة من الطلب موجودة في العنوان بهيكل الحروف الساكنة."""
+    sk = _skeleton(hay).replace(" ", "")
+    if not sk or not words:
+        return 0.0
+    hits = 0
+    for w in words:
+        piece = _skeleton(w).replace(" ", "")
+        if len(piece) >= 2 and piece in sk:
+            hits += 1
+    return hits / len(words)
+
+
 def _song_score(query: str, title: str, artist: str) -> float:
     """0.6 للعنوان و0.4 للفنان — عشان الكوفر والريمكس ما يغلبوش الأصل."""
     norm_q = _norm(query)
@@ -3534,6 +3574,9 @@ def _song_score(query: str, title: str, artist: str) -> float:
         artist_hit = 1.0 if any(w in artist_hay for w in artist_words) else 0.0
     if not aliases and not artist_words:
         artist_hit = 1.0 if any(w in artist_hay for w in words) else 0.0
+    if title_hits == 0 and re.search(r"[\u0600-\u06FF]", "".join(title_words)):
+        # الطلب عربي والعنوان لاتيني: قارن هيكل الحروف الساكنة (ترانسليتريشن)
+        title_hits = _skeleton_hits(title_words, title)
     score = 0.6 * title_hits + 0.4 * artist_hit
     if artist_hit and title_hits < 0.5 and aliases:
         # العنوان لاتيني والطلب عربي: مطابقة الفنان إشارة قوية لوحدها
