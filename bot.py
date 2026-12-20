@@ -4218,7 +4218,8 @@ async def _word_doc(update: Update, context: ContextTypes.DEFAULT_TYPE, request:
 PRIVACY = """رسايلك بتتبعت لمزوّد ذكاء اصطناعي عشان يرد عليك.
 في الاختبار الحالي بنستخدم الخطة المجانية من مزوّد الذكاء الاصطناعي. المزوّد ممكن يستخدم اللي تبعته والردود لتحسين خدماته، ومراجعين ممكن يشوفوها. ما تبعتش بيانات شخصية أو سرية أو ملفات تخص ناس تانية، حتى في الاختبار.
 لو بعت صورة أو تسجيل أو ملف، محتواه ممكن يتبعت للمزوّد. التفريغ وشرح الصور والملفات مش بيتحفظوا في ذاكرة الدردشة عند سند. لو طلبت بحث أو تلخيص لينك، الطلب ممكن يروح لخدمة البحث أو الموقع المعني.
-سند بيحفظ المحادثة والملاحظات والتذكيرات واختيار /mode محليًا عشان يشغّل المميزات دي. /reset يمسح سجل محادثتك من عند سند فقط، مش الملاحظات أو التذكيرات أو اختيار الأسلوب (/mode reset يمسحه) أو النسخ اللي خرجت للمزوّد أو تيليجرام. النسخة الحالية على تخزين مؤقت: البيانات ممكن تضيع مع إعادة التشغيل أو النشر."""
+سند بيحفظ المحادثة والملاحظات والتذكيرات واختيار /mode محليًا عشان يشغّل المميزات دي. /reset يمسح سجل محادثتك من عند سند فقط، مش الملاحظات أو التذكيرات أو اختيار الأسلوب (/mode reset يمسحه) أو النسخ اللي خرجت للمزوّد أو تيليجرام. النسخة الحالية على تخزين مؤقت: البيانات ممكن تضيع مع إعادة التشغيل أو النشر.
+طلبات التطوير: لو طلبت حاجة سند مش قادر يعملها، سند بيبعت لصاحب البوت نص طلبك مكتوب زي ما هو + اليوزرنيم العام بتاعك بس، عشان يعرف يظبطها. مش بيتبعت رقم تليفونك ولا ملفات ولا أي حاجة من جروبات — التحويل ده في المحادثة الخاصة بس. الطلبات متخزنة عند صاحب البوت وممكن تمسحها لو طلبت. تقدر توقف التحويل تمامًا بكلمة /forward off، وصاحب البوت يقدر يوقفه لكل الناس."""
 
 
 # ------------------------------------------------------------------ الأوامر
@@ -6488,7 +6489,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if link:
             await _handle_link(update, context, link)
             return
-        if forward_wanted(text):
+        if forward_wanted(text) and getattr(message.chat, "type", "") == "private":
             await _send(message, await forward_request(context.bot, user, text))
             bump(user.id, "msgs")
             return
@@ -9737,7 +9738,7 @@ FORWARD_HINTS = ("اتصل بيا", "اتصل بي", "كلمني تليفون", 
                  "بث مباشر", "افتح الكاميرا", "سجل صوتي", "احذف رسايلي", "امسح رسايلي",
                  "اعمل فيديو", "ولّد فيديو", "صمم لي لعبة", "اعمل موقع")
 
-FORWARD_REPLY = "معلش، الحاجة دي مش قادر أعملها دلوقتي. بعتها لصاحب البوت وأكيد هيرد عليك."
+FORWARD_REPLY = "معلش، الحاجة دي مش قادر أعملها دلوقتي. هبلّغ صاحب البوت بطلبك عشان يظبطها."
 FORWARD_LIMIT_PER_HOUR = 10
 _forward_sent: list[float] = []
 _forward_enabled = True
@@ -9939,8 +9940,18 @@ def _forward_save_msg(req_id: str, msg_id: str) -> None:
         db.commit()
 
 
+_PHONE_RE = re.compile(r"\+?\d[\d\s\-()]{6,}\d")
+
+
+def _forward_clean(text: str) -> str:
+    """يشيل أرقام التليفون من نص الطلب قبل ما يتبعت لصاحب البوت."""
+    out = _PHONE_RE.sub("[رقم متشال]", text or "")
+    return re.sub(r"\s+", " ", out).strip()[:500]
+
+
 def _forward_body(user, request_text: str, req_id: str, count: int, when: str | None = None) -> str:
     """نص «طلب تطوير»: العنوان، المستخدم، النص بالحرف، رقم الطلب."""
+    request_text = _forward_clean(request_text)
     who = ("@" + user.username) if getattr(user, "username", None) else "بدون يوزرنيم"
     if count > 1:
         head = "طلب تطوير (اتكرر %d مرات) — %s" % (count, when or now_iso())
@@ -10949,7 +10960,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
             req_id, count, mid, ts = _forward_store(_U(), text)
             body = _forward_body(_U(), text, req_id, count, ts)
             out = ["wanted=%s" % wanted, "req_id=%s count=%d" % (req_id, count),
-                   "---- رسالة المالك ----", body]
+                   "---- رسالة المالك ----", body,
+                   "---- رد المستخدم ----", FORWARD_REPLY]
             if send_it:
                 owner = int(os.getenv("OWNER_ID") or 9206229379)
                 token = (os.getenv("BOT_TOKEN") or "").strip()
