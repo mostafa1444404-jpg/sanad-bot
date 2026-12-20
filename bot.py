@@ -4538,6 +4538,44 @@ async def cmd_bizresume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _send(update.effective_message, "سند رجع يرد على حسابك.")
 
 
+MENU_TEXT = """*لوحة مميزات سند*
+
+💬 *المحادثة*: رد فوري بالعامية وبأي لغة، كل رسالة لوحدها، يفتكر المستخدم، ستيكرز.
+
+📚 *للطلبة*: شرح درس، امتحان بإجابات، كروت مراجعة، حل مسائل خطوة بخطوة، جدول مذاكرة، صورة صفحة كتاب → نص وملخص وكروت وامتحان، تصحيح إنجليزي، سيرة ذاتية PDF.
+
+📄 *الملفات*: PDF نص/بحث/تلخيص، Word وExcel وPowerPoint، تحليل Excel برسم، OCR.
+
+🎨 *الصور*: تكبير وتنضيف وألوان وقص وفلاتر وواترمارك وتحويل صيغة، وتوليد صور بعلامة @sanad1_ai.
+
+🎬 *الوسائط*: تنزيل من تيك توك وإنستجرام وفيسبوك وX وبينترست وسناب، صوت MP3، جودات، موسيقى بغلاف ومعاينة وروابط.
+
+🧰 *أدوات*: حاسبة، نسبة، وحدات، حساب فلوس، وقت الدول، طقس، عملة، QR، باسورد، عدّ كلمات، مؤقت، حاسبة عمر.
+
+🗂️ *تنظيم*: تذكيرات، ملاحظات وبحث فيها، بحث نت بمصدر، قراءة لينك ومراجعة موقع، ترجمة، زخرفة.
+
+🎮 *تسلية*: خمن الرقم، حجر ورقة مقص، ثقافة، كلمة من حروف، X-O.
+
+🛡️ *للمالك*: تشغيل وإيقاف الميزات، دعوات بكوتة، حماية جروبات، طلبات التطوير."""
+
+MENU_WORDS = ("/menu", "المميزات", "مميزاتك")
+
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """لوحة المميزات: نص منظم بس، من غير أزرار."""
+    await _send(update.effective_message, MENU_TEXT)
+    log.info("SANAD_MENU sent chars=%d", len(MENU_TEXT))
+
+
+def _wants_menu(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    if any(low == w.lower() for w in MENU_WORDS):
+        return True
+    return low.startswith("لوحة المميزات")
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     await _send(
@@ -6657,6 +6695,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         link = only_url(text)
         if link:
             await _handle_link(update, context, link)
+            return
+        if _wants_menu(text):
+            await _send(message, MENU_TEXT)
+            log.info("SANAD_MENU sent chars=%d", len(MENU_TEXT))
             return
         if getattr(message.chat, "type", "") == "private" and _friend_wanted(text):
             await _friend_help(update, context, text)
@@ -9574,6 +9616,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("script", cmd_script))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("privacy", cmd_privacy))
     app.add_handler(CommandHandler("memory", cmd_memory))
@@ -11564,7 +11607,10 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 if chat_type != "private":
                     out.append("A: [جروب — مفيش تحويل ولا بدائل]")
                     continue
-                if _friend_wanted(text):
+                if _wants_menu(text):
+                    out.append("menu=True")
+                    out.append("A: " + MENU_TEXT)
+                elif _friend_wanted(text):
                     try:
                         class _U:
                             id = int((params.get("uid") or ["5550001"])[0] or 5550001)
