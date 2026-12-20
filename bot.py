@@ -3532,7 +3532,7 @@ def _skeleton(text: str) -> str:
             out.append(ch)
         elif ch.isspace():
             out.append(" ")
-    joined = re.sub(r"[aeiouy']", "", "".join(out))
+    joined = re.sub(r"[aeiouwy']", "", "".join(out))
     return re.sub(r"\s+", " ", joined).strip()
 
 
@@ -3571,7 +3571,8 @@ def _song_score(query: str, title: str, artist: str) -> float:
             artist_hit = 1.0
             break
     if not artist_hit and artist_words:
-        artist_hit = 1.0 if any(w in artist_hay for w in artist_words) else 0.0
+        # الاسم لازم يتطابق كله: «محمد» لوحدها مش كفاية عشان تبقى نفس الفنان
+        artist_hit = 1.0 if all(w in artist_hay for w in artist_words) else 0.0
     if not aliases and not artist_words:
         artist_hit = 1.0 if any(w in artist_hay for w in words) else 0.0
     if title_hits == 0 and re.search(r"[\u0600-\u06FF]", "".join(title_words)):
