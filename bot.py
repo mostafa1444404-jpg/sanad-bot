@@ -1876,6 +1876,8 @@ HELP = """<b>اللي سند بيعمله:</b>
 • يكتبلك رسالة أو بوست أو سيرة ذاتية — /cv
 • يرسم صورة من وصفك، ويترجم نص
 • ينظم يومك — تذكيرات /remind وملاحظات /note
+• بحث عميق بتقرير وملف وورد بمصادره — «اعملي تقرير عن…»
+• ترجمة بأمر واحد لأي لغة — /tr en النص
 • مواقيت الصلاة وتنبيه قبل الأذان /prayer، والطقس وتنبيه مطر /rain
 • سعر الدهب بالجنيه، إسعافات أولية وأرقام طوارئ، وحاسبة بالجنيه
 • يرد بصوته بالمصري لو طلبت «قولها بصوتك»
@@ -3063,6 +3065,8 @@ HELP = """<b>اللي سند بيعمله:</b>
 • يكتبلك رسالة أو بوست أو سيرة ذاتية — /cv
 • يرسم صورة من وصفك، ويترجم نص
 • ينظم يومك — تذكيرات /remind وملاحظات /note
+• بحث عميق بتقرير وملف وورد بمصادره — «اعملي تقرير عن…»
+• ترجمة بأمر واحد لأي لغة — /tr en النص
 • مواقيت الصلاة وتنبيه قبل الأذان /prayer، والطقس وتنبيه مطر /rain
 • سعر الدهب بالجنيه، إسعافات أولية وأرقام طوارئ، وحاسبة بالجنيه
 • يرد بصوته بالمصري لو طلبت «قولها بصوتك»
@@ -4579,7 +4583,7 @@ MENU_TEXT_2 = """🧰 <b>أدوات</b>
 حاسبة بالجنيه ونسبة ووحدات وعملة وطقس وتوقعات ومواقيت صلاة وتنبيه قبل الأذان وسعر الدهب وQR وباسورد ومؤقت وحاسبة عمر.
 
 🗂️ <b>تنظيم</b>
-تذكيرات وملاحظات وأرقام طوارئ وإسعافات أولية وبحث نت بمصادر وقراءة لينك وترجمة وزخرفة وسكريبت ريلز.
+تذكيرات وملاحظات وأرقام طوارئ وإسعافات أولية وبحث نت بمصادر وتقرير بملف وقراءة لينك وترجمة وزخرفة وسكريبت ريلز.
 
 🎮 <b>تسلية</b>
 خمن الرقم وحجر ورقة مقص وثقافة وكلمة من حروف وX-O، ومعاهم نقاط.
@@ -6794,6 +6798,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if _wants_song(text):
             await _handle_song(update, context, text)
             return
+        try:
+            topic = research_topic(text)
+        except Exception:  # noqa: BLE001
+            topic = None
+        if topic:
+            await _with_progress(message, "بدور على مصادر وبكتب التقرير…",
+                                 lambda: _deep_research(update, context, topic))
+            return
         _link = first_url(text)
         if _link and any(h in text.casefold() for h in SITE_REVIEW_HINTS):
             await _with_progress(message, "بفتح اللينك وبقرا الصفحة…",
@@ -7505,7 +7517,8 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if wants_ocr(caption):
                 await _answer(
                     update, context, OCR_SYSTEM,
-                    "استخرج كل النص اللي في الصورة دي زي ما هو، من غير أي تعليق.",
+                    "استخرج كل النص اللي في الصورة دي زي ما هو. وبعد النص، لو فيه مسألة أو معادلة "
+                    "أو جدول، حلها أو لخّصها في سطرين تحت عنوان «الخلاصة:». لو مفيش، متضيفش أي حاجة.",
                     attachments=[Attachment(mime, data)],
                     max_tokens=1600, remember="(استخراج نص من صورة)", mode="photo",
                 )
@@ -9422,6 +9435,7 @@ async def post_init(app: Application) -> None:
                     BotCommand("search", "بحث في النت"),
                     BotCommand("remind", "فكرني بحاجة"),
                     BotCommand("reminders", "تذكيراتي"),
+                    BotCommand("tr", "ترجمة بأمر واحد"),
                     BotCommand("prayer", "مواقيت الصلاة والتنبيه"),
                     BotCommand("rain", "الطقس وتنبيه المطر"),
                     BotCommand("notes", "ملاحظاتي"),
@@ -9444,6 +9458,7 @@ async def post_init(app: Application) -> None:
             BotCommand("post", "انشر في قناة (للأدمن)"),
             BotCommand("search", "بحث في النت"),
             BotCommand("reminders", "تذكيراتي"),
+            BotCommand("tr", "ترجمة بأمر واحد"),
             BotCommand("prayer", "مواقيت الصلاة والتنبيه"),
             BotCommand("rain", "الطقس وتنبيه المطر"),
             BotCommand("notes", "ملاحظاتي"),
@@ -9831,6 +9846,170 @@ async def tool_prayer(city: str) -> str:
         return "خدمة المواقيت مش متاحة دلوقتي. جرّب بعد شوية."
     log.info("SANAD_TOOL kind=prayer city=%s n=%d", info.get("label"), len(info.get("times") or []))
     return prayer_text(info)
+
+
+
+# ======================================================================
+# بحث عميق بتقرير، وترجمة بأمر واحد
+# ======================================================================
+
+RESEARCH_HINTS = ("بحث عميق", "بحث موسع", "ابحث بعمق", "بحث بمصادر", "تقرير شامل",
+                  "اعملي تقرير", "اعمل تقرير", "تقرير عن", "deep research")
+
+RESEARCH_SYSTEM = """انت باحث مصري. هيوصلك موضوع ونتايج بحث حقيقية بمصادرها.
+اكتب تقرير منظم بالعامية المصرية المفهومة، بالشكل ده بالظبط:
+# عنوان التقرير
+## الخلاصة
+من ٣ لـ٥ نقط
+## التفاصيل
+من ٤ لـ٦ عناوين فرعية، وتحت كل واحد فقرة قصيرة
+## الأرقام المهمة
+أي رقم ومعاه مصدره، ولو مفيش اكتب: مفيش أرقام مؤكدة في المصادر
+قواعد صارمة: ممنوع تخترع رقم أو مصدر. أي حاجة مش في المصادر اكتبها [مش مؤكد].
+مفيش مقدمة ولا حشو."""
+
+LANG_CODES = {"en": "الإنجليزية", "fr": "الفرنسية", "de": "الألمانية", "es": "الإسبانية",
+              "it": "الإيطالية", "tr": "التركية", "ar": "العربية المصرية", "ru": "الروسية",
+              "hi": "الهندية", "ur": "الأردية", "fa": "الفارسية", "zh": "الصينية",
+              "ja": "اليابانية", "ko": "الكورية", "pt": "البرتغالية", "nl": "الهولندية",
+              "sv": "السويدية", "id": "الإندونيسية", "he": "العبرية", "el": "اليونانية"}
+
+
+def research_topic(text: str) -> str | None:
+    flat = _flat(text)
+    if not any(_flat(hint) in flat for hint in RESEARCH_HINTS):
+        return None
+    out = text or ""
+    for hint in sorted(RESEARCH_HINTS, key=len, reverse=True):
+        out = re.sub(re.escape(hint), " ", out, flags=re.IGNORECASE)
+    out = re.sub(r"^\s*(عن|حول)\s+", "", out.strip())
+    out = " ".join(out.split()).strip(" :،,.-؟?")
+    return out if len(out) >= 3 else ""
+
+
+async def _deep_research(update: Update, context: ContextTypes.DEFAULT_TYPE, topic: str) -> None:
+    """بحث بمصادر + تقرير منظم + ملف وورد فيه قائمة المصادر."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    if limits is not None:
+        try:
+            ok, used_now, cap = limits.allow(user.id)
+        except Exception:  # noqa: BLE001
+            ok, used_now, cap = True, 0, 0
+        if not ok:
+            log.info("SANAD_LIMIT hit u=%s used=%s cap=%s", uid_tag(user.id), used_now, cap)
+            await _send(message, limits.LIMIT_LINE.format(used=used_now, limit=cap))
+            return
+    queries = [topic, topic + " 2026"]
+    results: list = []
+    seen: set = set()
+    for query in queries:
+        try:
+            found = await web_search(settings, query)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_RESEARCH search_failed %s", type(exc).__name__)
+            found = []
+        for item in found:
+            if item.url not in seen:
+                seen.add(item.url)
+                results.append(item)
+    if not results:
+        await _send(message, "البحث مش راجع نتايج دلوقتي. جرّب بعد شوية أو صيغة تانية للموضوع.")
+        return
+    prompt = ("الموضوع: %s\n\nنتايج البحث:\n%s\n\nاكتب التقرير بالشكل المطلوب."
+              % (topic, format_for_model(results[:10])))
+    try:
+        reply = await chat(settings, RESEARCH_SYSTEM, [], prompt, max_tokens=2400)
+    except RateLimited:
+        await _send(message, "حصة خدمة الذكاء الاصطناعي خلصت مؤقتًا. جرّب في وقت تاني.")
+        return
+    except Blocked:
+        await _send(message, "الخدمة مقدرتش تعالج الموضوع ده. جرّب صيغة تانية.")
+        return
+    except (LLMError, httpx.HTTPError):
+        log.warning("SANAD_RESEARCH provider_unavailable")
+        await _send(message, "خدمة الكتابة مش متاحة دلوقتي. جرّب بعد شوية.")
+        return
+    body = _plain(reply.text)
+    await _send(message, "التقرير عن «%s»:\n\n%s\n\nالمصادر: %s"
+                % (topic, body[:1400], sources_line(results)))
+    if office_tools is not None:
+        try:
+            listing = "\n".join("- " + item.url for item in results[:10])
+            data, _meta = await asyncio.to_thread(
+                office_tools.make_docx, body + "\n\n## المصادر\n" + listing, topic)
+            await message.reply_document(document=io.BytesIO(data),
+                                         filename=office_tools.safe_name(topic),
+                                         caption="التقرير كملف وورد، وقائمة المصادر في آخره.")
+            log.info("SANAD_RESEARCH docx bytes=%d sources=%d", len(data), len(results))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_RESEARCH docx_failed %s", type(exc).__name__)
+            await _send(message, "التقرير اتكتب فوق، بس ملف الوورد مش اتعمل. جرّب تاني.")
+    bump(user.id, "msgs")
+
+
+async def _research_probe(topic: str) -> bytes:
+    """فحص حي للبحث العميق على السيرفر: بحث + تقرير + ملف وورد، بدون تيليجرام."""
+    settings = load()
+    results: list = []
+    seen: set = set()
+    for query in (topic, topic + " 2026"):
+        try:
+            found = await web_search(settings, query)
+        except Exception as exc:  # noqa: BLE001
+            return ("search_failed=%s" % type(exc).__name__).encode("utf-8")
+        for item in found:
+            if item.url not in seen:
+                seen.add(item.url)
+                results.append(item)
+    if not results:
+        return b"no_results"
+    prompt = ("الموضوع: %s\n\nنتايج البحث:\n%s\n\nاكتب التقرير بالشكل المطلوب."
+              % (topic, format_for_model(results[:10])))
+    reply = await chat(settings, RESEARCH_SYSTEM, [], prompt, max_tokens=1600)
+    body = _plain(reply.text)
+    size = 0
+    if office_tools is not None:
+        try:
+            listing = "\n".join("- " + item.url for item in results[:10])
+            data, _meta = await asyncio.to_thread(
+                office_tools.make_docx, body + "\n\n## المصادر\n" + listing, topic)
+            size = len(data)
+        except Exception as exc:  # noqa: BLE001
+            size = -1
+            log.warning("SANAD_RESEARCH probe docx_failed %s", type(exc).__name__)
+    head = "sources=%d docx_bytes=%d provider=%s chars=%d" % (
+        len(results), size, reply.provider, len(body))
+    return (head + "\n---\n" + body[:1200]).encode("utf-8")
+
+
+async def cmd_tr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/tr en النص — ترجمة بأمر واحد لأي لغة، أو رد على رسالة واكتب /tr fr."""
+    message = update.effective_message
+    args = [word for word in (context.args or []) if word.strip()]
+    target = None
+    if args:
+        first = args[0].casefold().strip(":،,")
+        if first in LANG_CODES:
+            target = LANG_CODES[first]
+            args = args[1:]
+        else:
+            named = translate_target(args[0])
+            if named:
+                target = named
+                args = args[1:]
+    source = " ".join(args).strip()
+    reply = getattr(message, "reply_to_message", None)
+    if not source and reply is not None:
+        source = (reply.text or reply.caption or "").strip()
+    if len(source) < 2:
+        await _send(message, "اكتب النص بعد الأمر، مثال: /tr en أنا جعان. أو اعمل رد على رسالة واكتب /tr fr.")
+        return
+    target = target or translate_default_target(source)
+    await _answer(update, context, TRANSLATE_SYSTEM,
+                  f"اللغة الهدف: {target}\nالنص:\n{source[:2000]}",
+                  max_tokens=900, remember="(ترجمة)")
 
 
 # ------------------------------------------------------------------ الطقس والتوقعات
@@ -10621,6 +10800,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("script", cmd_script))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("tr", cmd_tr))
     app.add_handler(CommandHandler("prayer", cmd_prayer))
     app.add_handler(CommandHandler("rain", cmd_rain))
     app.add_handler(CommandHandler("id", cmd_id))
@@ -12587,6 +12767,28 @@ class _HealthHandler(BaseHTTPRequestHandler):
                     out.append("send_failed=%s" % type(exc).__name__)
             status, body_out = 200, "\n".join(out).encode("utf-8")
             self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body_out)))
+            self.end_headers()
+            self.wfile.write(body_out)
+            return
+
+        if path.rstrip("/") == "/researchprobe":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            topic = (params.get("topic") or ["أسعار الذهب في مصر"])[0][:120]
+            try:
+                body_out = asyncio.run(_research_probe(topic))
+            except Exception as exc:  # noqa: BLE001
+                body_out = ("probe_error=%s" % type(exc).__name__).encode("utf-8")
+            logging.getLogger("sanad.probe").info("SANAD_RESEARCHPROBE bytes=%d", len(body_out))
+            self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body_out)))
             self.end_headers()
