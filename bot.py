@@ -6584,10 +6584,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:  # noqa: BLE001
             p_city = None
         if p_city is not None:
+            p_city = await _resolve_city(user.id, p_city, "القاهرة")
             prayer_reply = await _with_progress(message, "بجيب مواقيت الصلاة…",
                                                 lambda: tool_prayer(p_city))
             if prayer_reply:
                 await _send(message, prayer_reply)
+                if "مش لاقي مدينة" not in prayer_reply:
+                    await asyncio.to_thread(set_last_city, user.id, p_city)
             bump(user.id, "msgs")
             return
         try:
@@ -6636,13 +6639,20 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             bump(user.id, "msgs")
             return
         try:
-            city = daily_tools.weather_city(text)
+            city = _weather_city(text)
         except Exception:  # noqa: BLE001
             city = None
         if city is not None:
+            assumed = not city_name(city)
+            city = await _resolve_city(user.id, city, "القاهرة")
+            city = city or "القاهرة"
             weather_reply = await _with_progress(message, "بجيب الطقس…", lambda: tool_weather(city))
             if weather_reply:
+                if assumed and "مش لاقي مدينة" not in weather_reply:
+                    weather_reply += "\n(حسبت القاهرة — لو عايز مدينة تانية اكتب: الطقس في ...)"
                 await _send(message, weather_reply)
+                if "مش لاقي مدينة" not in weather_reply:
+                    await asyncio.to_thread(set_last_city, user.id, city)
             bump(user.id, "msgs")
             return
         try:
@@ -9766,10 +9776,135 @@ def _place_after(text: str, keys) -> str:
     return ""
 
 
+# ======================================================================
+# اسم المدينة: من غير كلمات السؤال، و«محافظة كفر الشيخ» = «كفر الشيخ»
+# ======================================================================
+
+CITY_STOP = ("اي", "ايه", "إيه", "كام", "بكام", "فين", "ازاي", "إزاي", "امتى", "إمتى", "امتي",
+             "دلوقتي", "دلوقت", "حالا", "النهاردة", "النهارده", "بكرة", "بكره", "اليوم",
+             "ياريت", "عايز", "اعرف", "قولي", "من", "فضلك", "لو", "سمحت", "بقى", "بقي",
+             "درجة", "الحرارة", "حرارة", "الدرجة", "الدنيا", "دنيا", "الاسبوع")
+_CITY_STOP_SET = {_flat(word) for word in CITY_STOP}
+_CITY_PREFIX = {_flat(word) for word in ("محافظة", "محافظه", "مركز", "مدينة", "مدينه", "حي", "قسم")}
+_CITY_CACHE: dict = {}
+_CITY_TABLE_READY = False
+
+
+def city_name(raw: str) -> str:
+    """بينضّف اسم المدينة: يشيل أدوات الاستفهام وكلمات الوقت ولقب المحافظة."""
+    words = []
+    for token in (raw or "").split():
+        clean = token.strip(" ،,.:؛-؟?\"'")
+        folded = _flat(clean)
+        if not folded or folded in _PLACE_NOISE_SET or folded in _CITY_STOP_SET:
+            continue
+        if folded in _CITY_PREFIX:
+            continue
+        if len(folded) < 3:
+            continue
+        if any(ch.isdigit() for ch in folded):
+            continue
+        words.append(clean)
+    return " ".join(words).strip(" ،,.:؛-")
+
+
+def _city_tables() -> bool:
+    global _CITY_TABLE_READY
+    if _CITY_TABLE_READY:
+        return True
+    if not _pg_dsn():
+        return False
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE IF NOT EXISTS sanad_city ("
+                            " user_id BIGINT PRIMARY KEY, city TEXT, updated TIMESTAMPTZ DEFAULT now())")
+            conn.commit()
+        _CITY_TABLE_READY = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_CITY table failed: %s", type(exc).__name__)
+        return False
+
+
+def set_last_city(user_id: int, city: str) -> None:
+    city = (city or "").strip()
+    if not city:
+        return
+    _CITY_CACHE[int(user_id)] = city
+    if not _city_tables():
+        return
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO sanad_city(user_id, city) VALUES (%s,%s)"
+                            " ON CONFLICT (user_id) DO UPDATE SET city=EXCLUDED.city, updated=now()",
+                            (int(user_id), city))
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_CITY write failed: %s", type(exc).__name__)
+
+
+def last_city(user_id: int) -> str:
+    if int(user_id) in _CITY_CACHE:
+        return _CITY_CACHE[int(user_id)]
+    if not _city_tables():
+        return ""
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT city FROM sanad_city WHERE user_id=%s", (int(user_id),))
+                row = cur.fetchone()
+        city = (row[0] if row else "") or ""
+        if city:
+            _CITY_CACHE[int(user_id)] = city
+        return city
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_CITY read failed: %s", type(exc).__name__)
+        return ""
+
+
+WEATHER_WORD_LIST = ("الطقس", "طقس", "الجو", "درجة الحرارة", "درجه الحراره", "حرارة",
+                     "هتمطر", "المطر", "مطر", "شمسية", "شمسيه")
+
+
+def _weather_city(text: str):
+    """None يعني مش سؤال طقس. "" يعني سؤال طقس من غير مدينة."""
+    if daily_tools is None:
+        return None
+    raw = daily_tools.weather_city(text)
+    if raw is None:
+        flat_text = _flat(text)
+        if not any(_flat(word) in flat_text for word in ("هتمطر", "مطر", "شمسيه", "شمسية")):
+            return None
+        raw = _place_after(text, ("هتمطر", "مطر"))
+    cleaned = city_name(raw)
+    if cleaned:
+        return cleaned
+    flat = _flat(text)
+    for word in WEATHER_WORD_LIST:
+        pos = flat.find(_flat(word))
+        if pos > 0:
+            head = city_name(text[:pos])
+            if head:
+                return head
+    return ""
+
+
+async def _resolve_city(user_id: int, raw: str, fallback: str = "") -> str:
+    """المدينة من الرسالة، وإلا آخر مدينة استخدمها، وإلا فاضي (البوت يسأل)."""
+    city = city_name(raw)
+    if city:
+        return city
+    remembered = await asyncio.to_thread(last_city, user_id)
+    return remembered or fallback
+
+
 # ------------------------------------------------------------------ مواقيت الصلاة
 
 PRAYER_KEYS = ("مواقيت الصلاه", "مواعيد الصلاه", "اوقات الصلاه", "وقت الصلاه",
-               "امتي الاذان", "الاذان", "اذان")
+               "امتي الاذان", "الاذان", "اذان",
+               "الصلاه فين", "صلاه فين", "الصلاه امتي", "صلاه امتي")
 PRAYER_NAMES = (("Fajr", "الفجر"), ("Dhuhr", "الظهر"), ("Asr", "العصر"),
                 ("Maghrib", "المغرب"), ("Isha", "العشاء"))
 PRAYER_ALERT_KEYS = ("نبهني قبل الاذان", "نبهني قبل الصلاه", "تنبيه الصلاه", "تنبيه الاذان",
@@ -9781,7 +9916,7 @@ def prayer_city(text: str):
     flat = _flat(text)
     if not any(key in flat for key in PRAYER_KEYS):
         return None
-    return _place_after(text, PRAYER_KEYS)
+    return city_name(_place_after(text, PRAYER_KEYS))
 
 
 def prayer_alert_intent(text: str):
@@ -13325,6 +13460,13 @@ class _HealthHandler(BaseHTTPRequestHandler):
                         out.append("A[tool-prayer]: " + asyncio.run(tool_prayer(prayer_city(text))))
                     except Exception as exc:  # noqa: BLE001
                         out.append("A: prayer_error=%s" % type(exc).__name__)
+                elif _weather_city(text) is not None:
+                    _wcity = _weather_city(text) or "القاهرة"
+                    out.append("A[weather-city]: %s" % _wcity)
+                    try:
+                        out.append("A[tool-weather]: " + asyncio.run(tool_weather(_wcity)).splitlines()[0])
+                    except Exception as exc:  # noqa: BLE001
+                        out.append("A: weather_error=%s" % type(exc).__name__)
                 elif gold_wanted(text):
                     try:
                         out.append("A[tool-gold]: " + asyncio.run(tool_gold()))
