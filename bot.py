@@ -9634,14 +9634,14 @@ WEATHER_CODES = {
 }
 
 
-async def _http_json(url: str, timeout: float = 8.0) -> dict | None:
+async def _http_json(url: str, timeout: float = 8.0, headers: dict | None = None) -> dict | None:
     """نداء JSON بمهلة وإعادة محاولة واحدة. بيرجّع None بدل ما يرفع استثناء."""
     timeout_cfg = httpx.Timeout(timeout, connect=5.0)
     host = urlparse(url).netloc
     for attempt in (1, 2):
         try:
             async with httpx.AsyncClient(timeout=timeout_cfg, follow_redirects=True) as client:
-                resp = await client.get(url)
+                resp = await client.get(url, headers=headers)
                 if resp.status_code == 200:
                     return resp.json()
                 log.warning("SANAD_HTTP host=%s status=%s try=%s", host, resp.status_code, attempt)
@@ -9838,6 +9838,77 @@ async def tool_prayer(city: str) -> str:
 RAIN_CODES = {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99}
 _DAY_LABELS = ("بكرة", "بعد بكرة", "تالت يوم")
 
+# بديل مجاني بدون مفتاح لما Open-Meteo يرد 429 (حاصل مع IP مشترك)
+MET_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+MET_HEADERS = {"User-Agent": "sanad-telegram-bot/1.0 (free weather fallback)"}
+MET_SYMBOLS = (
+    ("heavyrainandthunder", "عاصفة رعدية"), ("rainandthunder", "عاصفة رعدية"),
+    ("heavysnow", "تلج غزير"), ("snow", "تلج"), ("sleet", "مطر متجمد"),
+    ("heavyrain", "مطر غزير"), ("lightrain", "مطر خفيف"), ("rain", "مطر"),
+    ("clearsky", "صافي"), ("fair", "صافي غالبًا"), ("partlycloudy", "غيوم متفرقة"),
+    ("cloudy", "غائم"), ("fog", "شبورة"),
+)
+
+
+def met_symbol(code: str) -> str:
+    flat = (code or "").lower()
+    for key, label in MET_SYMBOLS:
+        if key in flat:
+            return label
+    return "حالة جوية غير معروفة"
+
+
+def met_wet(code: str, mm: float) -> bool:
+    flat = (code or "").lower()
+    return mm >= 0.2 or any(word in flat for word in ("rain", "sleet", "snow", "thunder"))
+
+
+async def _met_forecast(lat, lon, label: str) -> dict | None:
+    """توقعات MET Norway: درجة الحرارة والمطر، بدون أي نسبة مخترعة."""
+    data = await _http_json("%s?lat=%.4f&lon=%.4f" % (MET_URL, float(lat), float(lon)),
+                            headers=MET_HEADERS)
+    series = ((data or {}).get("properties") or {}).get("timeseries") or []
+    if not series:
+        return None
+    first = ((series[0].get("data") or {}).get("instant") or {}).get("details") or {}
+    days: dict = {}
+    order: list = []
+    for entry in series:
+        day = str(entry.get("time") or "")[:10]
+        details = ((entry.get("data") or {}).get("instant") or {}).get("details") or {}
+        temp = details.get("air_temperature")
+        if not day or temp is None:
+            continue
+        if day not in days:
+            days[day] = {"date": day, "tmin": temp, "tmax": temp, "code": 0,
+                         "rain": 0, "mm": 0.0, "wet": False, "desc": "حالة جوية غير معروفة"}
+            order.append(day)
+        bucket = days[day]
+        bucket["tmin"] = min(bucket["tmin"], temp)
+        bucket["tmax"] = max(bucket["tmax"], temp)
+        nxt = (entry.get("data") or {}).get("next_6_hours") or {}
+        symbol = (nxt.get("summary") or {}).get("symbol_code") or ""
+        amount = float(((nxt.get("details") or {}).get("precipitation_amount") or 0) or 0)
+        if symbol:
+            bucket["desc"] = met_symbol(symbol)
+            bucket["symbol"] = symbol
+        bucket["mm"] = max(bucket["mm"], amount)
+        bucket["wet"] = bucket["wet"] or met_wet(symbol, amount)
+    current = {"temperature_2m": first.get("air_temperature"),
+               "relative_humidity_2m": first.get("relative_humidity"),
+               "wind_speed_10m": (round(float(first.get("wind_speed") or 0) * 3.6)
+                                  if first.get("wind_speed") is not None else None),
+               "weather_code": 0}
+    return {"label": label, "current": current, "days": [days[d] for d in order[:3]],
+            "source": "MET Norway"}
+
+
+def _pick_forecast(open_meteo: dict | None, met: dict | None) -> dict | None:
+    """Open-Meteo الأول، ولو رفض الطلب (429) بنستخدم MET Norway."""
+    if open_meteo and not open_meteo.get("error"):
+        return open_meteo
+    return met
+
 
 async def weather_forecast(city: str, use_cache: bool = True) -> dict | None:
     place = await _geocode((city or "القاهرة").strip())
@@ -9857,6 +9928,10 @@ async def weather_forecast(city: str, use_cache: bool = True) -> dict | None:
         "precipitation_probability_max&forecast_days=3&timezone=auto"
         f"&latitude={lat}&longitude={lon}")
     if not data:
+        fallback = await _met_forecast(lat, lon, label)
+        if fallback:
+            _FORECAST_CACHE[key] = (time.time(), fallback)
+            return fallback
         return {"label": label, "error": "api", "current": {}, "days": []}
     daily = data.get("daily") or {}
     codes = daily.get("weather_code") or []
@@ -9892,10 +9967,15 @@ def weather_text(info: dict) -> str:
         lines.append(" · ".join(extra))
     for index, day in enumerate((info.get("days") or [])[:3]):
         label = _DAY_LABELS[index] if index < len(_DAY_LABELS) else "يوم %d" % (index + 1)
-        desc = WEATHER_CODES.get(int(day.get("code") or 0), "حالة غير معروفة")
-        lines.append("%s: %s، %s° / %s° · احتمال مطر %d%%" % (
-            label, desc, day.get("tmax"), day.get("tmin"), day.get("rain") or 0))
-    lines.append("(المصدر: Open-Meteo)")
+        desc = day.get("desc") or WEATHER_CODES.get(int(day.get("code") or 0), "حالة غير معروفة")
+        if "symbol" in day:
+            rain_line = ("مطر متوقع %.1f مم" % float(day.get("mm") or 0)) if day.get("wet") \
+                else "مفيش مطر متوقع"
+        else:
+            rain_line = "احتمال مطر %d%%" % int(day.get("rain") or 0)
+        lines.append("%s: %s، %s° / %s° · %s" % (
+            label, desc, day.get("tmax"), day.get("tmin"), rain_line))
+    lines.append("(المصدر: %s)" % (info.get("source") or "Open-Meteo"))
     return "\n".join(lines)
 
 
@@ -10214,12 +10294,14 @@ async def _rain_tick(app: Application) -> None:
         if not info or not info.get("days"):
             continue
         today = info["days"][0]
-        if int(today.get("rain") or 0) < 50 and int(today.get("code") or 0) not in RAIN_CODES:
+        wet = bool(today.get("wet"))
+        if not wet and int(today.get("rain") or 0) < 50 and int(today.get("code") or 0) not in RAIN_CODES:
             continue
         slot = now.date().isoformat()
         if await asyncio.to_thread(alert_mark, row["user_id"], "rain", slot):
-            body = "☔ الدنيا هتمطر النهاردة في %s — احتمال مطر %d%%. خد معاك شمسية." % (
-                info.get("label"), int(today.get("rain") or 0))
+            chance = ("مطر متوقع %.1f مم" % float(today.get("mm") or 0)) if "symbol" in today \
+                else ("احتمال مطر %d%%" % int(today.get("rain") or 0))
+            body = "☔ الدنيا هتمطر النهاردة في %s — %s. خد معاك شمسية." % (info.get("label"), chance)
             try:
                 await app.bot.send_message(int(row["user_id"]), body)
                 log.info("SANAD_ALERT kind=rain")
