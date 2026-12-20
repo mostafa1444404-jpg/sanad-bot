@@ -2589,9 +2589,12 @@ async def _ddg(client: httpx.AsyncClient, query: str) -> list[Result]:
                 last = SearchError(f"{name} {resp.status_code}")
                 continue
             results = parser(resp.text)
+            usable = good_sources(results, limit=5)
+            if usable:
+                log.info("search ok via %s (%s نتايج، %s مقبول)", name, len(results), len(usable))
+                return usable
             if results:
-                log.info("search ok via %s (%s نتايج)", name, len(results))
-                return results
+                log.info("search junk via %s (%s نتايج مرفوضة)", name, len(results))
             last = SearchError(f"{name} مفيش نتايج")
         except (httpx.HTTPError, SearchError) as exc:
             last = exc
@@ -10187,7 +10190,8 @@ def coding_wanted(text: str) -> bool:
 
 JUNK_HOSTS = ("instagram.com", "facebook.com", "pinterest.", "tiktok.com", "x.com",
               "twitter.com", "threads.net", "snapchat.com", "quora.com", "answers.yahoo",
-              "reddit.com/r/", "linkedin.com/posts")
+              "reddit.com/r/", "linkedin.com/posts", "bing.com", "microsoft.com",
+              "microsoftedge.microsoft.com", "duckduckgo.com", "google.com/search")
 
 
 def good_sources(results, limit: int = 10) -> list:
@@ -10409,10 +10413,12 @@ async def _research_probe(topic: str) -> bytes:
             found = await web_search(settings, query)
         except Exception as exc:  # noqa: BLE001
             return ("search_failed=%s" % type(exc).__name__).encode("utf-8")
-        for item in found:
+        for item in good_sources(found):
             if item.url not in seen:
                 seen.add(item.url)
                 results.append(item)
+        if len(results) >= 4:
+            break
     if not results:
         return b"no_results"
     prompt = ("الموضوع: %s\n\nنتايج البحث:\n%s\n\nاكتب التقرير بالشكل المطلوب."
