@@ -3239,6 +3239,9 @@ async def _send(message, text: str, html_mode: bool = False, **kwargs) -> None:
             return
         except BadRequest:
             pass
+    if html_mode:
+        # لو تيليجرام رفض الـHTML، منبعتش الوسوم ظاهرة للمستخدم
+        text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
     try:
         sent = await message.reply_text(text, **kwargs)
     except Exception as exc:
@@ -4538,25 +4541,36 @@ async def cmd_bizresume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _send(update.effective_message, "سند رجع يرد على حسابك.")
 
 
-MENU_TEXT = """<b>لوحة مميزات سند</b>
+MENU_TEXT = """<b>سند — إيه اللي بيعمله</b>
 
-💬 <b>المحادثة</b>: رد فوري بالعامية وبأي لغة، كل رسالة لوحدها، يفتكر المستخدم، ستيكرز.
+💬 <b>المحادثة</b>
+رد فوري بالعامية وبأي لغة، ويفتكرك.
 
-📚 <b>للطلبة</b>: شرح درس، امتحان بإجابات، كروت مراجعة، حل مسائل خطوة بخطوة، جدول مذاكرة، صورة صفحة كتاب → نص وملخص وكروت وامتحان، تصحيح إنجليزي، سيرة ذاتية PDF.
+📚 <b>للطلبة</b>
+شرح، امتحان بإجابات، كروت مراجعة، حل خطوة بخطوة، وجدول مذاكرة.
 
-📄 <b>الملفات</b>: PDF نص/بحث/تلخيص، Word وExcel وPowerPoint، تحليل Excel برسم، OCR.
+📄 <b>الملفات</b>
+PDF وWord وExcel وPowerPoint: نص، تلخيص، بحث، ورسم بياني.
 
-🎨 <b>الصور</b>: تكبير وتنضيف وألوان وقص وفلاتر وواترمارك وتحويل صيغة، وتوليد صور بعلامة @sanad1_ai.
+🎨 <b>الصور</b>
+تكبير، تنضيف، قص، فلاتر، واترمارك، وتوليد صور.
 
-🎬 <b>الوسائط</b>: تنزيل من تيك توك وإنستجرام وفيسبوك وX وبينترست وسناب، صوت MP3، جودات، موسيقى بغلاف ومعاينة وروابط.
+🎬 <b>الوسائط</b>
+تنزيل من تيك توك وإنستجرام وفيسبوك وX، صوت MP3، وموسيقى بغلاف ومعاينة."""
 
-🧰 <b>أدوات</b>: حاسبة، نسبة، وحدات، حساب فلوس، وقت الدول، طقس، عملة، QR، باسورد، عدّ كلمات، مؤقت، حاسبة عمر.
+MENU_TEXT_2 = """🧰 <b>أدوات</b>
+حاسبة، نسبة، وحدات، فلوس، عملة، وقت الدول، طقس، QR، باسورد، مؤقت، حاسبة عمر.
 
-🗂️ <b>تنظيم</b>: تذكيرات، ملاحظات وبحث فيها، بحث نت بمصدر، قراءة لينك ومراجعة موقع، ترجمة، زخرفة.
+🗂️ <b>تنظيم</b>
+تذكيرات، ملاحظات، بحث نت بمصدر، قراءة لينك، ترجمة، زخرفة.
 
-🎮 <b>تسلية</b>: خمن الرقم، حجر ورقة مقص، ثقافة، كلمة من حروف، X-O.
+🎮 <b>تسلية</b>
+خمن الرقم، حجر ورقة مقص، ثقافة، كلمة من حروف، X-O.
 
-🛡️ <b>للمالك</b>: تشغيل وإيقاف الميزات، دعوات بكوتة، حماية جروبات، طلبات التطوير."""
+🛡️ <b>للمالك</b>
+تشغيل وإيقاف الميزات، دعوات، حماية جروبات، طلبات التطوير.
+
+اكتب اسم أي حاجة من دي وهتشتغل."""
 
 MENU_WORDS = ("/menu", "المميزات", "مميزاتك")
 
@@ -4564,7 +4578,8 @@ MENU_WORDS = ("/menu", "المميزات", "مميزاتك")
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """لوحة المميزات: نص منظم بس، من غير أزرار."""
     await _send(update.effective_message, MENU_TEXT, html_mode=True)
-    log.info("SANAD_MENU sent chars=%d", len(MENU_TEXT))
+    await _send(update.effective_message, MENU_TEXT_2, html_mode=True)
+    log.info("SANAD_MENU sent parts=2 chars=%d", len(MENU_TEXT) + len(MENU_TEXT_2))
 
 
 def _wants_menu(text: str) -> bool:
@@ -6699,7 +6714,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         if _wants_menu(text):
             await _send(message, MENU_TEXT, html_mode=True)
-            log.info("SANAD_MENU sent chars=%d", len(MENU_TEXT))
+            await _send(message, MENU_TEXT_2, html_mode=True)
+            log.info("SANAD_MENU sent parts=2 chars=%d", len(MENU_TEXT) + len(MENU_TEXT_2))
             return
         if getattr(message.chat, "type", "") == "private" and _friend_wanted(text):
             await _friend_help(update, context, text)
@@ -11611,6 +11627,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 if _wants_menu(text):
                     out.append("menu=True")
                     out.append("A: " + MENU_TEXT)
+                    out.append("A2: " + MENU_TEXT_2)
                 elif _friend_wanted(text):
                     try:
                         class _U:
