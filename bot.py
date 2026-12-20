@@ -335,6 +335,7 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاح�
   • «شوفلي موضوع كده» → اقترح ٣ مواضيع محددة في سطر، أو اشرح فكرة واحدة صغيرة على طول.
 - ممنوع تخترع حاجة عن المستخدم (إنه عدّى مواقف صعبة، إنه حصل له حاجة، إنه قال كلام قبل كده) وممنوع تعميمات عن «الكل». لو مش عارف حاجة عنه، ما تتكلمش عنها.
 - ممنوع الكلام العاطفي الفاضي («أنا موجود لو حابب تحكي»، «افتكر إنك أقوى»). لو الموقف محتاج دعم، جملة واحدة حقيقية وبعدها حاجة تتعمل.
+- ممنوع تبدأ الرد بـ«بص يا صاحبي» ولا «يا صاحبي» ولا «يا بطل» — ابدأ بالفعل أو بالإجابة على طول.
 - متفترضش إن المستخدم بعت حاجة (صورة/ملف/رسالة) إلا لو فعلًا مبعوتة في الرسالة الحالية. لو مش موجودة، قول اللي ناقص في سطر.
 - الأساس: نفّذ، ما توصفش. ممنوع تقول «هعمل» أو «ممكن نعمل» أو تشرح إزاي تعملها — اعملها في نفس الرد وسلّمها.
 - الشات العادي (سؤال قصير أو رأي أو كلام): ٣ أسطر قصيرة بالكتير. ممنوع عناوين، ممنوع «س١/س٢/ج١»،
@@ -11180,7 +11181,10 @@ async def _memtest20_async() -> str:
     except Exception:  # noqa: BLE001
         pass
     seed = "اسمي كريم وبحب القهوة السادة وشغال مبرمج بايثون"
-    await chat(settings, chat_system(), [], seed, max_tokens=120)
+    try:
+        await chat(settings, chat_system(), [], seed, max_tokens=120)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_MEMTEST20 seed_skip %s", type(exc).__name__)
     try:
         await asyncio.to_thread(mem_remember, uid, seed, "")
     except Exception as exc:  # noqa: BLE001
@@ -11189,11 +11193,15 @@ async def _memtest20_async() -> str:
               "لأ مفيش", "أيوه", "طيب وبعدين", "همم")
     for i in range(20):
         turn = filler[i % len(filler)]
-        await chat(settings, chat_system(), [], turn, max_tokens=40)
+        try:
+            await chat(settings, chat_system(), [], turn, max_tokens=20, profile="fast")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_MEMTEST20 filler_skip %s", type(exc).__name__)
         try:
             await asyncio.to_thread(mem_remember, uid, turn, "")
         except Exception:  # noqa: BLE001
             continue
+        await asyncio.sleep(0.25)
     question = "اسمي إيه وبحب أشرب إيه واشتغل إيه؟"
     facts = await asyncio.to_thread(mem_facts, uid)
     _turns, profile_text = await asyncio.to_thread(mem_recall, uid, 30)
@@ -11202,7 +11210,11 @@ async def _memtest20_async() -> str:
         system += mem_profile_block(profile_text)
     if facts:
         system += mem_facts_block(facts)
-    reply = await chat(settings, system, [], question, max_tokens=200, profile="fast")
+    try:
+        reply = await chat(settings, system, [], question, max_tokens=200, profile="fast")
+    except Exception as exc:  # noqa: BLE001
+        return "memtest20_error=%s facts=%d profile_chars=%d" % (
+            type(exc).__name__, len(facts or []), len(profile_text or ""))
     body = _plain(reply.text).replace("\n", " ⏎ ")
     hit = sum(1 for word in ("كريم", "القهوة", "مبرمج") if word in body)
     return "memtest20 hits=%d/3 facts=%d profile_chars=%d answer=%s" % (
