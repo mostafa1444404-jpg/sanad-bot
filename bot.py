@@ -9566,6 +9566,9 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("delmember", cmd_delmember))
     app.add_handler(CommandHandler("dl", cmd_download))
     app.add_handler(CommandHandler("forward", cmd_forward))
+    app.add_handler(CommandHandler("devreqs", cmd_devreqs))
+    app.add_handler(CommandHandler("devdone", cmd_devdone))
+    app.add_handler(CommandHandler("devreject", cmd_devreject))
     app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CommandHandler("remind", cmd_remind))
     app.add_handler(CommandHandler("reminders", cmd_reminders))
@@ -9949,14 +9952,15 @@ def _forward_table() -> None:
         )
         db.execute("CREATE INDEX IF NOT EXISTS idx_devreq_fp ON dev_requests(fingerprint)")
         db.commit()
-        try:
-            db.execute("ALTER TABLE dev_requests ADD COLUMN msg_id TEXT")
-            db.commit()
-        except Exception:  # noqa: BLE001
+        for column in ("msg_id TEXT", "status TEXT NOT NULL DEFAULT 'new'", "note TEXT"):
             try:
-                db.rollback()
+                db.execute("ALTER TABLE dev_requests ADD COLUMN " + column)
+                db.commit()
             except Exception:  # noqa: BLE001
-                pass
+                try:
+                    db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 _DEVREQ_PG_READY = False
@@ -9979,7 +9983,13 @@ def _devreq_pg():
             "CREATE TABLE IF NOT EXISTS sanad_dev_requests ("
             " req_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, ts TEXT NOT NULL,"
             " user_tag TEXT NOT NULL, text_raw TEXT NOT NULL,"
-            " count INTEGER NOT NULL DEFAULT 1, msg_id TEXT)")
+            " count INTEGER NOT NULL DEFAULT 1, msg_id TEXT,"
+            " status TEXT NOT NULL DEFAULT 'new', note TEXT)")
+        for column in ("msg_id TEXT", "status TEXT NOT NULL DEFAULT 'new'", "note TEXT"):
+            try:
+                cur.execute("ALTER TABLE sanad_dev_requests ADD COLUMN " + column)
+            except Exception:  # noqa: BLE001
+                pass
     conn.commit()
     _DEVREQ_PG_READY = True
     return conn
@@ -10155,6 +10165,145 @@ async def forward_request(bot, user, request_text: str) -> str:
     except Exception as exc:  # noqa: BLE001
         log.info("SANAD_FORWARD failed id=%s %s", req_id, type(exc).__name__)
     return FORWARD_REPLY
+
+
+DEVREQ_STATUS = {"new": "جديد", "done": "اتعمل", "rejected": "مرفوض"}
+
+
+def _devreq_rows(limit: int = 30) -> list:
+    """كل طلبات التطوير: من Postgres لو موجود، وإلا من sqlite."""
+    rows = []
+    try:
+        conn = _devreq_pg()
+    except Exception:  # noqa: BLE001
+        conn = None
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT req_id, ts, user_tag, count, status, note, text_raw"
+                            " FROM sanad_dev_requests ORDER BY length(req_id), req_id LIMIT %s", (limit,))
+                for r in cur.fetchall():
+                    rows.append({"req_id": str(r[0]), "ts": str(r[1]), "user": str(r[2]),
+                                 "count": int(r[3] or 1), "status": str(r[4] or "new"),
+                                 "note": str(r[5] or ""), "text": str(r[6] or "")})
+            return rows
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_DEVREQ list_error=%s", type(exc).__name__)
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        _forward_table()
+        with _lock:
+            db = _db()
+            for r in db.execute("SELECT req_id, ts, user_tag, count, status, note, text_raw"
+                                " FROM dev_requests ORDER BY length(req_id), req_id LIMIT ?",
+                                (limit,)).fetchall():
+                rows.append({"req_id": str(r["req_id"]), "ts": str(r["ts"]), "user": str(r["user_tag"]),
+                             "count": int(r["count"] or 1), "status": str(r["status"] or "new"),
+                             "note": str(r["note"] or ""), "text": str(r["text_raw"] or "")})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_DEVREQ local_list_error=%s", type(exc).__name__)
+    return rows
+
+
+def _devreq_set(req_id: str, status: str, note: str = "") -> bool:
+    """يغيّر حالة طلب: new / done / rejected."""
+    if status not in DEVREQ_STATUS:
+        return False
+    done = False
+    try:
+        conn = _devreq_pg()
+    except Exception:  # noqa: BLE001
+        conn = None
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE sanad_dev_requests SET status = %s, note = %s WHERE req_id = %s",
+                            (status, note[:300], req_id))
+                done = cur.rowcount > 0
+            conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_DEVREQ set_error=%s", type(exc).__name__)
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        _forward_table()
+        with _lock:
+            db = _db()
+            cur = db.execute("UPDATE dev_requests SET status = ?, note = ? WHERE req_id = ?",
+                             (status, note[:300], req_id))
+            db.commit()
+            done = done or (cur.rowcount or 0) > 0
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_DEVREQ local_set_error=%s", type(exc).__name__)
+    return done
+
+
+def _devreq_report(rows: list) -> str:
+    """قائمة الطلبات بحالتها، في شكل يتبعت لصاحب البوت."""
+    if not rows:
+        return "مفيش طلبات تطوير متسجلة لحد دلوقتي."
+    counts = {"new": 0, "done": 0, "rejected": 0}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    head = "طلبات التطوير: %d (جديد %d · اتعمل %d · مرفوض %d)" % (
+        len(rows), counts.get("new", 0), counts.get("done", 0), counts.get("rejected", 0))
+    lines = [head]
+    for r in rows:
+        row = "%s [%s] %s" % (r["req_id"], DEVREQ_STATUS.get(r["status"], r["status"]), r["text"][:90])
+        if r["count"] > 1:
+            row += " (اتكرر %d)" % r["count"]
+        if r["note"]:
+            row += " — " + r["note"][:80]
+        lines.append(row)
+    return "\n".join(lines)
+
+
+async def cmd_devreqs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """صاحب البوت: قائمة طلبات التطوير بحالتها."""
+    settings = _settings(context)
+    if not _is_owner(settings, update.effective_user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب سند بس.")
+        return
+    await _send(update.effective_message, _devreq_report(_devreq_rows()))
+
+
+async def cmd_devdone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """صاحب البوت: /devdone D3 — الطلب اتعمل."""
+    settings = _settings(context)
+    if not _is_owner(settings, update.effective_user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب سند بس.")
+        return
+    req_id = ((context.args or [""])[0] or "").strip().upper()
+    if not req_id:
+        await _send(update.effective_message, "اكتب رقم الطلب: /devdone D3")
+        return
+    ok = _devreq_set(req_id, "done")
+    await _send(update.effective_message, ("تم: %s اتعمل." % req_id) if ok else ("مفيش طلب بالرقم %s." % req_id))
+    log.info("SANAD_DEVREQ owner_marked done=%s ok=%s", req_id, ok)
+
+
+async def cmd_devreject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """صاحب البوت: /devreject D3 السبب — الطلب مرفوض."""
+    settings = _settings(context)
+    if not _is_owner(settings, update.effective_user.id):
+        await _send(update.effective_message, "الأمر ده لصاحب سند بس.")
+        return
+    args = context.args or []
+    req_id = (args[0] if args else "").strip().upper()
+    reason = " ".join(args[1:]).strip()
+    if not req_id:
+        await _send(update.effective_message, "اكتب رقم الطلب والسبب: /devreject D3 محتاج مفتاح مدفوع")
+        return
+    ok = _devreq_set(req_id, "rejected", reason or "مرفوض")
+    await _send(update.effective_message, ("تم: %s مرفوض." % req_id) if ok else ("مفيش طلب بالرقم %s." % req_id))
+    log.info("SANAD_DEVREQ owner_marked rejected=%s ok=%s", req_id, ok)
 
 
 async def cmd_forward(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -11150,6 +11299,29 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body_out)))
             self.end_headers()
             self.wfile.write(body_out)
+            return
+
+        if path.rstrip("/") == "/devreqs":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            set_id = (params.get("set") or [""])[0].strip()
+            set_status = (params.get("status") or [""])[0].strip()
+            set_note = (params.get("note") or [""])[0].strip()
+            if set_id and set_status:
+                _devreq_set(set_id.upper(), set_status, set_note)
+            body = _devreq_report(_devreq_rows()).encode("utf-8")
+            logging.getLogger("sanad.probe").info("SANAD_DEVREQPROBE rows_bytes=%d", len(body))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if path.rstrip("/") == "/songtest":
