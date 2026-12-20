@@ -451,12 +451,15 @@ def song_system() -> str:
     return SONG_SYSTEM
 
 
-def chat_system(today: str | None = None, user_name: str | None = None, mode: str | None = None) -> str:
+def chat_system(today: str | None = None, user_name: str | None = None, mode: str | None = None,
+                extra: str = "") -> str:
     user_line = f"اسم اللي بتكلمه: {user_name}." if user_name else ""
     text = CHAT_SYSTEM.format(today=today or today_ar(), user_line=user_line).strip()
     text += features_block()
     if mode in _PERSONAS:
         text += "\nأسلوب الرد المفضّل: " + _PERSONAS[mode][1]
+    if extra:
+        text += extra
     return text
 
 
@@ -2355,22 +2358,23 @@ async def chat(settings: Settings, system: str, history: list[tuple[str, str]],
                 errors.append(str(exc))
 
         if settings.openrouter_api_key:
-            try:
-                text, tokens = await _openai_style(
-                    client, OPENROUTER_URL,
-                    {
-                        "Authorization": f"Bearer {settings.openrouter_api_key}",
-                        "HTTP-Referer": f"https://t.me/{settings.bot_username}",
-                        "X-Title": "Sanad Bot",
-                    },
-                    settings.openrouter_model, messages, max_tokens,
-                )
-                log.info("openrouter/%s ok (%s tokens)", settings.openrouter_model, tokens)
-                return Reply(text=text, provider="openrouter", model=settings.openrouter_model,
-                             tokens=tokens, errors=errors)
-            except (LLMError, httpx.HTTPError) as exc:
-                log.warning("openrouter failed: %s", exc)
-                errors.append(str(exc))
+            for model_name in openrouter_models(settings.openrouter_model):
+                try:
+                    text, tokens = await _openai_style(
+                        client, OPENROUTER_URL,
+                        {
+                            "Authorization": f"Bearer {settings.openrouter_api_key}",
+                            "HTTP-Referer": f"https://t.me/{settings.bot_username}",
+                            "X-Title": "Sanad Bot",
+                        },
+                        model_name, messages, max_tokens,
+                    )
+                    log.info("openrouter/%s ok (%s tokens)", model_name, tokens)
+                    return Reply(text=text, provider="openrouter", model=model_name,
+                                 tokens=tokens, errors=errors)
+                except (LLMError, httpx.HTTPError) as exc:
+                    log.warning("openrouter failed: %s", exc)
+                    errors.append(str(exc))
 
         if settings.cf_account_id and settings.cf_api_token and not attachments:
             # بديل: Cloudflare لما Gemini يفشل
@@ -2386,6 +2390,27 @@ async def chat(settings: Settings, system: str, history: list[tuple[str, str]],
                 errors.append(str(exc))
 
     raise LLMError("كل الموديلات مشغولة: " + " | ".join(errors[-2:]))
+
+
+OPENROUTER_FREE_FALLBACKS = (
+    "google/gemma-4-26b-a4b-it:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "qwen/qwen3-235b-a22b:free",
+)
+
+
+def openrouter_models(configured: str) -> list[str]:
+    """موديل OpenRouter المظبوط، وبعده نسخته المجانية، وبعدهم بدائل مجانية — كلهم بـ:free."""
+    out: list[str] = []
+    first = (configured or "").strip()
+    if first:
+        out.append(first)
+        if ":" not in first:
+            out.append(first + ":free")
+    for model in OPENROUTER_FREE_FALLBACKS:
+        if model not in out:
+            out.append(model)
+    return out[:4]
 
 
 def _extract_json(text: str) -> dict:
@@ -5934,6 +5959,9 @@ def _cookie_file(document) -> bool:
 async def _file_progress(update, context):
     message = update.effective_message
     document = getattr(message, "document", None)
+    if document is not None and (document.file_name or "").casefold().endswith(".ics"):
+        await _import_ics(update, context, document)
+        return
     if document is not None and _cookie_file(document):
         log.warning("SANAD_COOKIE_REFUSED chat=%s", getattr(update.effective_chat, "id", 0))
         await message.reply_text(
@@ -6431,6 +6459,113 @@ def set_persona(user_id: int, mode: str | None) -> None:
     if mode is not None and mode not in _PERSONAS:
         raise ValueError("Invalid persona")
     _prefs().set(user_id, mode)
+
+
+_PERSONA_CUSTOM_READY = False
+_PERSONA_CUSTOM: dict[int, str] = {}
+
+
+def _persona_custom_table() -> bool:
+    global _PERSONA_CUSTOM_READY
+    if _PERSONA_CUSTOM_READY:
+        return True
+    if not _pg_dsn():
+        return False
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE IF NOT EXISTS sanad_persona_custom ("
+                            " user_id BIGINT PRIMARY KEY, style TEXT NOT NULL,"
+                            " updated TIMESTAMPTZ DEFAULT now())")
+        conn.commit()
+        _PERSONA_CUSTOM_READY = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_PERSONA table failed: %s", type(exc).__name__)
+        return False
+
+
+def set_persona_custom(user_id: int, style: str) -> None:
+    """أسلوب حر بيكتبه المستخدم بنفسه، في Postgres عشان يفضل بعد أي إعادة تشغيل."""
+    text = " ".join((style or "").split())[:200]
+    uid = int(user_id)
+    if not text:
+        _PERSONA_CUSTOM.pop(uid, None)
+        if not _persona_custom_table():
+            return
+        try:
+            with _pg_connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM sanad_persona_custom WHERE user_id=%s", (uid,))
+            conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_PERSONA clear failed: %s", type(exc).__name__)
+        return
+    _PERSONA_CUSTOM[uid] = text
+    if not _persona_custom_table():
+        return
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO sanad_persona_custom(user_id,style) VALUES(%s,%s)"
+                            " ON CONFLICT (user_id) DO UPDATE SET style=EXCLUDED.style, updated=now()",
+                            (uid, text))
+        conn.commit()
+        log.info("SANAD_PERSONA saved chars=%d", len(text))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_PERSONA save failed: %s", type(exc).__name__)
+
+
+def get_persona_custom(user_id: int) -> str:
+    uid = int(user_id)
+    if uid in _PERSONA_CUSTOM:
+        return _PERSONA_CUSTOM[uid]
+    if not _persona_custom_table():
+        return ""
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT style FROM sanad_persona_custom WHERE user_id=%s", (uid,))
+                row = cur.fetchone()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_PERSONA read failed: %s", type(exc).__name__)
+        return ""
+    style = (row[0] if row else "") or ""
+    if style:
+        _PERSONA_CUSTOM[uid] = style
+    return style
+
+
+def persona_style(user_id: int) -> str:
+    """سطر واحد بيتضاف للبرومبت لو المستخدم كتب أسلوب بنفسه."""
+    style = get_persona_custom(user_id)
+    if not style:
+        return ""
+    return ("\nأسلوب المستخدم اللي طلبه بنفسه (طبّقه من غير ما تكسر القواعد اللي فوق، "
+            "ومن غير ما تقول إنك بتغيّر شخصيتك): " + style)
+
+
+async def cmd_persona(update, context):
+    """/persona <نص> — شخصية سند بالأسلوب اللي المستخدم عايزه، /persona reset يمسحها."""
+    if not await _gate(update, context, requires_model=False):
+        return
+    user, msg = update.effective_user, update.effective_message
+    raw = " ".join(context.args or []).strip()
+    if raw in {"reset", "امسح", "الافتراضي"}:
+        set_persona_custom(user.id, "")
+        await _send(msg, "مسحت أسلوبك الخاص، ورجعت للأسلوب العادي.")
+    elif not raw:
+        current = get_persona_custom(user.id)
+        if current:
+            await _send(msg, "أسلوبك الخاص دلوقتي: «%s»\nتمسحه بـ /persona reset." % current)
+        else:
+            await _send(msg, "اكتب الأسلوب اللي تحبه بعد الأمر. مثال:\n"
+                             "/persona اتكلم معايا بجدية ومختصر، ونادِني يا مصطفى.\n"
+                             "تمسحه بـ /persona reset.")
+    else:
+        set_persona_custom(user.id, raw)
+        await _send(msg, "تمام، هتكلم معاك بالأسلوب ده: «%s»" % " ".join(raw.split())[:200])
+    bump(user.id, "msgs")
 
 
 async def cmd_mode(update, context):
@@ -6963,7 +7098,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         await _answer(
             update, context,
-            chat_system(user_name=user.first_name, mode=get_persona(user.id)),
+            chat_system(user_name=user.first_name, mode=get_persona(user.id), extra=persona_style(user.id)),
             text, max_tokens=1800 if _deep_question(text) else 340, deliberate=_deep_question(text),
         )
 
@@ -7011,7 +7146,7 @@ async def _handle_song(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
 
     used = usage(user.id)
     if not settings.enable_search or used["searches"] >= settings.daily_search_limit:
-        await _answer(update, context, chat_system(user_name=user.first_name), text)
+        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)), text)
         return
 
     await _typing(context, message.chat_id)
@@ -7059,7 +7194,7 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = update.effective_user
     used = usage(user.id)
     if not settings.enable_search or used["searches"] >= settings.daily_search_limit:
-        await _answer(update, context, chat_system(user_name=user.first_name), text)
+        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)), text)
         return
 
     await _typing(context, update.effective_message.chat_id)
@@ -7067,7 +7202,7 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
         results = await web_search(settings, text)
     except Exception as exc:  # noqa: BLE001
         log.info("search skipped: %s", exc)
-        await _answer(update, context, chat_system(user_name=user.first_name), text)
+        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)), text)
         return
 
     bump(user.id, "searches")
@@ -8648,14 +8783,96 @@ REMIND_SYSTEM = """انت بتفهم أوامر التذكير بالعامية 
 - ردك JSON بس، مفيش أي كلام قبله أو بعده."""
 
 
+_REMIND_PG_READY = False
+
+
+def _remind_pg() -> bool:
+    """جدول التذكيرات في Postgres — الملف المحلي بيتصفّر مع كل إعادة تشغيل على الخطة المجانية."""
+    global _REMIND_PG_READY
+    if _REMIND_PG_READY:
+        return True
+    if not _pg_dsn():
+        return False
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE IF NOT EXISTS sanad_reminders ("
+                            " id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, text TEXT NOT NULL,"
+                            " due_epoch BIGINT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,"
+                            " created_at TEXT NOT NULL)")
+        conn.commit()
+        _REMIND_PG_READY = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_REMIND table failed: %s", type(exc).__name__)
+        return False
+
+
+def _remind_mirror(rid: int, user_id: int, text: str, due_epoch: int, created_at: str) -> None:
+    if not _remind_pg():
+        return
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO sanad_reminders(id,user_id,text,due_epoch,sent,created_at)"
+                            " VALUES(%s,%s,%s,%s,0,%s) ON CONFLICT (id) DO NOTHING",
+                            (int(rid), int(user_id), text, int(due_epoch), created_at))
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_REMIND mirror failed: %s", type(exc).__name__)
+
+
+def _remind_pg_drop(rid: int) -> None:
+    if not _remind_pg():
+        return
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM sanad_reminders WHERE id=%s", (int(rid),))
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_REMIND drop failed: %s", type(exc).__name__)
+
+
+def restore_reminders() -> int:
+    """بيرجّع التذكيرات المفتوحة من Postgres بعد أي إعادة تشغيل، عشان مفيش تذكير يضيع."""
+    if not _remind_pg():
+        return 0
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id,user_id,text,due_epoch,created_at"
+                            " FROM sanad_reminders WHERE sent=0")
+                rows = cur.fetchall()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_REMIND restore failed: %s", type(exc).__name__)
+        return 0
+    n = 0
+    with _lock:
+        for rid, uid, body, due, created in rows:
+            try:
+                _db().execute("INSERT INTO reminders(id,user_id,text,due_epoch,sent,created_at)"
+                              " VALUES(?,?,?,?,0,?) ON CONFLICT(id) DO NOTHING",
+                              (int(rid), int(uid), body, int(due), created))
+                n += 1
+            except Exception:  # noqa: BLE001
+                continue
+        _db().commit()
+    log.info("SANAD_REMIND restored=%d", n)
+    return n
+
+
 def add_reminder(user_id: int, text: str, due_epoch: int) -> int:
+    created = now_iso()
     with _lock:
         cur = _db().execute(
             "INSERT INTO reminders(user_id, text, due_epoch, sent, created_at) VALUES(?,?,?,0,?)",
-            (user_id, text, due_epoch, now_iso()),
+            (user_id, text, due_epoch, created),
         )
         _db().commit()
-        return int(cur.lastrowid)
+        rid = int(cur.lastrowid)
+    _remind_mirror(rid, user_id, text, due_epoch, created)
+    return rid
 
 
 def pending_reminders(user_id: int, limit: int = 10) -> list[sqlite3.Row]:
@@ -8688,6 +8905,7 @@ def mark_reminder_sent(reminder_id: int) -> None:
     with _lock:
         _db().execute("UPDATE reminders SET sent = 1 WHERE id = ?", (reminder_id,))
         _db().commit()
+    _remind_pg_drop(reminder_id)
 
 
 def cancel_reminder(user_id: int, reminder_id: int) -> bool:
@@ -8697,7 +8915,10 @@ def cancel_reminder(user_id: int, reminder_id: int) -> bool:
             (reminder_id, user_id),
         )
         _db().commit()
-        return cur.rowcount > 0
+        removed = cur.rowcount > 0
+    if removed:
+        _remind_pg_drop(reminder_id)
+    return removed
 
 
 AR_DAYS = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
@@ -8992,6 +9213,116 @@ async def cmd_unremind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _send(message, "تمام، شلت التذكير ده ✅")
     else:
         await _send(message, "مفيش تذكير بالرقم ده عندك. /reminders بيوريك اللي موجود.")
+
+
+def _ics_escape(text: str) -> str:
+    return ((text or "").replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\n", "\\n"))
+
+
+def _ics_unescape(text: str) -> str:
+    return (text or "").replace("\\n", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+
+
+def reminders_ics(user_id: int) -> bytes:
+    """تقويم .ics فيه كل التذكيرات المفتوحة — يفتح على جوجل وأبل وأوتلوك."""
+    rows = pending_reminders(user_id, 100)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Sanad//Sanad Bot//AR",
+             "CALSCALE:GREGORIAN", "X-WR-CALNAME:تذكيرات سند"]
+    for row in rows:
+        due = datetime.fromtimestamp(int(row["due_epoch"]), timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        lines += ["BEGIN:VEVENT",
+                  "UID:sanad-%d-%d@sanad" % (int(row["user_id"]), int(row["id"])),
+                  "DTSTAMP:" + stamp,
+                  "DTSTART:" + due,
+                  "SUMMARY:" + _ics_escape(row["text"]),
+                  "BEGIN:VALARM", "TRIGGER:-PT0M", "ACTION:DISPLAY",
+                  "DESCRIPTION:" + _ics_escape(row["text"]), "END:VALARM",
+                  "END:VEVENT"]
+    lines.append("END:VCALENDAR")
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def parse_ics(data: bytes, limit: int = 20) -> list[tuple[int, str]]:
+    """(وقت بالتوقيت, نص) من ملف ics. بيفهم DTSTART بـZ أو بتوقيت القاهرة أو تاريخ يوم كامل."""
+    try:
+        text = data.decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return []
+    text = text.replace("\r\n", "\n").replace("\n ", "").replace("\r", "\n")
+    out: list[tuple[int, str]] = []
+    for block in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", text, flags=re.S):
+        summary = ""
+        start = ""
+        for line in block.split("\n"):
+            line = line.strip()
+            if line.upper().startswith("SUMMARY:"):
+                summary = _ics_unescape(line[8:].strip())
+            elif line.upper().startswith("DTSTART"):
+                start = line.split(":", 1)[-1].strip()
+        if not start:
+            continue
+        raw = start.rstrip("Z")
+        due = None
+        try:
+            if "T" in raw:
+                dt = datetime.strptime(raw[:15], "%Y%m%dT%H%M%S")
+                dt = dt.replace(tzinfo=timezone.utc if start.endswith("Z") else CAIRO)
+            else:
+                dt = datetime.strptime(raw[:8], "%Y%m%d").replace(tzinfo=CAIRO)
+            due = int(dt.timestamp())
+        except ValueError:
+            due = None
+        if due is None:
+            continue
+        out.append((due, (summary or "موعد من التقويم")[:120]))
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def cmd_ics(update, context):
+    """/ics — يصدّر تذكيراتك كملف تقويم يفتح على أي تطبيق، ولو بعت ملف .ics بيستورد مواعيده."""
+    if not await _gate(update, context, requires_model=False):
+        return
+    user, message = update.effective_user, update.effective_message
+    rows = pending_reminders(user.id, 100)
+    if not rows:
+        await _send(message, "مفيش تذكيرات مفتوحة أصدّرها. اعمل واحد بـ«فكرني بكرة الساعة ٥ بكذا» "
+                             "وبعدها /ics.")
+        return
+    data = reminders_ics(user.id)
+    await message.reply_document(document=io.BytesIO(data), filename="sanad-reminders.ics",
+                                 caption="تقويم فيه %d تذكير. افتحه على جوجل كالندر أو الآيفون." % len(rows))
+    log.info("SANAD_ICS export n=%d bytes=%d", len(rows), len(data))
+
+
+async def _import_ics(update, context, document) -> None:
+    message, user = update.effective_message, update.effective_user
+    if (document.file_size or 0) > 512 * 1024:
+        await _send(message, "ملف التقويم كبير أوي. ابعت ملف أصغر من ٥١٢ كيلو.")
+        return
+    try:
+        tg_file = await document.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_ICS download failed %s", type(exc).__name__)
+        await _send(message, "مش قادر أقرا الملف. جرّب تبعته تاني.")
+        return
+    events = parse_ics(data)
+    now_epoch = int(time.time())
+    added = 0
+    for due, text in events:
+        if due <= now_epoch:
+            continue
+        add_reminder(user.id, text, due)
+        added += 1
+    log.info("SANAD_ICS import events=%d added=%d", len(events), added)
+    if not added:
+        await _send(message, "ملف التقويم مفيهوش مواعيد جاية. المواعيد اللي فاتت مش بتتضاف.")
+        return
+    await _send(message, "ضفت %d موعد من التقويم لتذكيراتك. /reminders بيوريك اللي عندك." % added)
 
 
 async def reminder_loop(app: Application) -> None:
@@ -9531,6 +9862,10 @@ async def post_stop(app: Application) -> None:
 
 async def post_init(app: Application) -> None:
 
+    try:
+        await asyncio.to_thread(restore_reminders)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_REMIND restore_skip %s", type(exc).__name__)
     mode = app.bot_data.get("settings")
     if mode is not None and not mode.open_signup:
         # وضع الدعوات: البداية بس هي الظاهرة، والأوامر الإدارية تفضل مستخبية
@@ -9550,6 +9885,8 @@ async def post_init(app: Application) -> None:
                     BotCommand("notes", "ملاحظاتي"),
                     BotCommand("cv", "سيرة ذاتية في ٦ أسئلة"),
                     BotCommand("mode", "اختار أسلوب سند"),
+                    BotCommand("persona", "شخصية سند على مزاجك"),
+                    BotCommand("ics", "تقويم تذكيراتك .ics"),
                     BotCommand("script", "هوك وخطوات تصوير وكابشن"),
                     BotCommand("video", "فيديو شرح قصير"),
                     BotCommand("privacy", "رسايلك بتروح فين"),
@@ -9558,6 +9895,8 @@ async def post_init(app: Application) -> None:
     else:
         commands = [
             BotCommand("mode", "اختار أسلوب سند"),
+            BotCommand("persona", "شخصية سند على مزاجك"),
+            BotCommand("ics", "تقويم تذكيراتك .ics"),
             BotCommand("script", "هوك وخطوات تصوير وكابشن"),
             BotCommand("start", "ابدأ من هنا — كل المميزات"),
             BotCommand("help", "كل الأوامر والحدود"),
@@ -10402,6 +10741,9 @@ RELEASES = (
         "ملخص صوتي من مقال أو نص",
         "وضع مساعد برمجة: اكتب كود، اشرح كود، صلّح خطأ",
         "فلتر لمصادر البحث عشان ما يرجعش لينكات فاضية",
+        "شخصية على مزاجك: /persona اكتب الأسلوب اللي تحبه",
+        "مزامنة تقويم: /ics يصدّر تذكيراتك، وابعت ملف .ics يضيف مواعيده",
+        "التذكيرات بقت محفوظة بره الملف، مش بتضيع لو الخدمة رستارت",
     )),
     ("19 ديسمبر 2026", (
         "تذكيرات وملاحظات — /remind و/note",
@@ -10491,7 +10833,7 @@ def good_sources(results, limit: int = 10) -> list:
         parsed = urllib.parse.urlparse(item.url or "")
         host = (parsed.netloc or "").casefold().replace("www.", "")
         path = (parsed.path or "").casefold()
-        if not host or "/explore/" in path or "/reel" in path:
+        if not host or "/explore/" in path or "/reel" in path or "/shorts" in path:
             continue
         if any(junk in host or junk in path for junk in JUNK_HOSTS):
             continue
@@ -10725,8 +11067,13 @@ async def _research_probe(topic: str) -> bytes:
         except Exception as exc:  # noqa: BLE001
             size = -1
             log.warning("SANAD_RESEARCH probe docx_failed %s", type(exc).__name__)
-    head = "sources=%d docx_bytes=%d provider=%s chars=%d" % (
-        len(results), size, reply.provider, len(body))
+    hosts: list[str] = []
+    for item in results:
+        host = urllib.parse.urlparse(item.url or "").netloc.replace("www.", "").casefold()
+        if host and host not in hosts:
+            hosts.append(host)
+    head = "sources=%d hosts=%s docx_bytes=%d provider=%s chars=%d" % (
+        len(results), ",".join(hosts[:6]), size, reply.provider, len(body))
     return (head + "\n---\n" + body[:1200]).encode("utf-8")
 
 
@@ -11543,6 +11890,8 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("bizresume", cmd_bizresume))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("mode", cmd_mode))
+    app.add_handler(CommandHandler("persona", cmd_persona))
+    app.add_handler(CommandHandler("ics", cmd_ics))
     app.add_handler(CommandHandler("script", cmd_script))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("menu", cmd_menu))
@@ -13532,6 +13881,68 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(body_out)
             return
 
+        if path.rstrip("/") == "/personaprobe":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            style = (params.get("style") or ["اتكلم معايا بجدية ومختصر"])[0][:200]
+            try:
+                set_persona_custom(0, style)
+                back = get_persona_custom(0)
+                line = persona_style(0)
+                base = chat_system(user_name="مصطفى")
+                with_style = chat_system(user_name="مصطفى", extra=line)
+                out = ("persona saved=%d read_back=%d prompt_grew=%d table=%s\n%s"
+                       % (len(" ".join(style.split())), len(back),
+                          1 if with_style != base else 0,
+                          "pg" if _persona_custom_table() else "none",
+                          line.strip()[:120])).encode("utf-8")
+                set_persona_custom(0, "")
+            except Exception as exc:  # noqa: BLE001
+                out = ("persona_error=%s" % type(exc).__name__).encode("utf-8")
+            log.info("SANAD_PERSONAPROBE bytes=%d", len(out))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
+        if path.rstrip("/") == "/icsprobe":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                sample = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20301231T170000Z\r\n"
+                          "SUMMARY:امتحان\\, الفصل\\; الأول\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                          ).encode("utf-8")
+                events = parse_ics(sample)
+                export = reminders_ics(0)
+                out = ("ics parsed=%d first=%s export_bytes=%d has_event=%d has_alarm=%d table=%s"
+                       % (len(events), (events[0][1] if events else "-"), len(export),
+                          1 if b"BEGIN:VEVENT" in export else 0,
+                          1 if b"BEGIN:VALARM" in export else 0,
+                          "pg" if _remind_pg() else "none")).encode("utf-8")
+            except Exception as exc:  # noqa: BLE001
+                out = ("ics_error=%s" % type(exc).__name__).encode("utf-8")
+            log.info("SANAD_ICSPROBE bytes=%d", len(out))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
         if path.rstrip("/") == "/researchprobe":
             params = urllib.parse.parse_qs(query)
             key = (params.get("key") or [""])[0]
@@ -13620,6 +14031,9 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 elif voice_wanted(text):
                     out.append("voice=True")
                     out.append("A: [نفس الرد + فويس]")
+                elif watch_intent(text):
+                    _w = watch_intent(text)
+                    out.append("A[watch]: %s=%s" % (_w[0], _w[1]))
                 elif prayer_alert_intent(text) is not None:
                     out.append("A[alert-prayer]: %s" % (prayer_alert_intent(text),))
                 elif prayer_city(text) is not None:
@@ -13662,6 +14076,12 @@ class _HealthHandler(BaseHTTPRequestHandler):
                     out.append("A[tool-firstaid]: " + first_aid_text(first_aid_topic(text)).splitlines()[0])
                 elif egp_calc(text):
                     out.append("A[tool-egp]: " + egp_calc(text))
+                elif wants_audio_summary(text):
+                    out.append("A[audio-summary]: نعم")
+                elif coding_wanted(text):
+                    out.append("A[coding]: نعم")
+                elif research_topic(text):
+                    out.append("A[research]: " + (research_topic(text) or "")[:60])
                 elif daily_tools is not None:
                     money = None
                     try:
