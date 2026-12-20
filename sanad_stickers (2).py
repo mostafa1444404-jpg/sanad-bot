@@ -9,7 +9,9 @@ import io
 import json
 import math
 import subprocess
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -288,7 +290,11 @@ def _multipart(fields: dict, files: dict):
 
 def _post(token: str, method: str, fields: dict, files: dict | None = None) -> dict:
     """نداء Bot API واحد. بيرجّع {"ok": bool, "result": ..., "description": ...}."""
-    payload, ctype = _multipart(fields, files or {})
+    if files:
+        payload, ctype = _multipart(fields, files)
+    else:
+        payload = urllib.parse.urlencode(fields).encode("utf-8")
+        ctype = "application/x-www-form-urlencoded"
     req = urllib.request.Request(API % (token, method), data=payload, method="POST",
                                  headers={"Content-Type": ctype})
     try:
@@ -318,32 +324,49 @@ def bot_id(token: str) -> int:
         return 0
 
 
-def create_pack(token: str, user_id: int, name: str, title: str, kinds=None) -> dict:
-    """ينشئ باك ستيكرز كامل. بيرجّع {"ok":.., "description":.., "name":..}."""
+def create_pack(token: str, user_id: int, name: str, title: str, kinds=None,
+                animated: bool = True) -> dict:
+    """ينشئ باك ستيكرز. الافتراضي متحرك (webm VP9 بشفافية) ولو الترميز وقع يبقى ثابت."""
     kinds = list(kinds or KEYS)
+    if animated:
+        blobs = [(kind, sticker_bytes(kind)) for kind in kinds]
+        fmt = "video" if all(pair[1][0] == "video" for pair in blobs) else "static"
+        blobs = [(kind, data if data[0] == fmt else ("static", webp(kind)))
+                 for kind, data in blobs]
+    else:
+        blobs = [(kind, ("static", webp(kind))) for kind in kinds]
+        fmt = "static"
     fields = {"user_id": str(int(user_id)), "name": name, "title": title,
-              "sticker_format": "static"}
+              "sticker_format": fmt}
     stickers, files = [], {}
-    for i, kind in enumerate(kinds):
+    for i, (kind, data) in enumerate(blobs):
         field = "s%d" % i
-        files[field] = ("%s.webp" % kind, webp(kind))
-        stickers.append({"sticker": "attach://%s" % field, "format": "static",
+        ext = "webm" if fmt == "video" else "webp"
+        files[field] = ("%s.%s" % (kind, ext), data)
+        stickers.append({"sticker": "attach://%s" % field, "format": fmt,
                          "emoji_list": [EMOJI.get(kind, "🙂")]})
     fields["stickers"] = json.dumps(stickers, ensure_ascii=False)
     data = _post(token, "createNewStickerSet", fields, files)
     data["name"] = name
+    data["format"] = fmt
     return data
 
 
-def add_to_pack(token: str, user_id: int, name: str, kinds) -> dict:
+def add_to_pack(token: str, user_id: int, name: str, kinds, animated: bool = True) -> dict:
     """يضيف ستيكرات ناقصة لباك موجود، واحد واحد."""
     results = []
     for kind in kinds:
+        fmt, ext = ("video", "webm") if animated else ("static", "webp")
+        try:
+            data_bytes = webm(kind) if animated else webp(kind)
+        except Exception:  # noqa: BLE001
+            fmt, ext, data_bytes = "static", "webp", webp(kind)
         fields = {"user_id": str(int(user_id)), "name": name,
-                  "sticker": json.dumps({"sticker": "attach://s0", "format": "static",
+                  "sticker": json.dumps({"sticker": "attach://s0", "format": fmt,
                                          "emoji_list": [EMOJI.get(kind, "🙂")]},
                                         ensure_ascii=False)}
-        data = _post(token, "addStickerToSet", fields, {"s0": ("%s.webp" % kind, webp(kind))})
+        data = _post(token, "addStickerToSet", fields,
+                     {"s0": ("%s.%s" % (kind, ext), data_bytes)})
         results.append((kind, bool(data.get("ok")), str(data.get("description") or "")[:80]))
     return {"ok": all(r[1] for r in results), "added": results}
 
@@ -483,7 +506,12 @@ def has_vp9(exe: str | None = None) -> bool:
 
 
 def webm(key: str, crf: int = 44, size: int = SIZE) -> bytes:
-    """ستيكر متحرك webm (VP9 + شفافية) من نفس صورة الستيكر الثابت."""
+    """ستيكر متحرك webm (VP9 + شفافية) من نفس صورة الستيكر الثابت.
+
+    الإطارات بتتكتب لـffmpeg إطار بإطار، والقراءة في ثريد تاني، عشان الذاكرة
+    تفضل صغيرة. النسخة القديمة كانت بتجمع الإطارات كلها مرة واحدة (~٧٥ ميجا)
+    وده وقّع الخدمة على الخطة المجانية.
+    """
     if Image is None:
         raise RuntimeError("Pillow مش متثبتة")
     base = Image.open(io.BytesIO(render(key, size=size, caption=size >= 200))).convert("RGBA")
@@ -496,18 +524,58 @@ def webm(key: str, crf: int = 44, size: int = SIZE) -> bytes:
            "-crf", str(crf), "-row-mt", "1", "-auto-alt-ref", "0",
            "-metadata:s:v:0", "alpha_mode=1", "-an", "-f", "webm", "-"]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE)
-    frames = b"".join(
-        _transform(base, *_motion(motion, i / max(1, total - 1)), size=size).tobytes()
-        for i in range(total))
-    out, err = proc.communicate(frames, timeout=180)
-    if proc.returncode != 0 or not out:
-        raise RuntimeError("ffmpeg: " + (err or b"").decode("utf-8", "ignore")[:200])
-    return out
+                            stderr=subprocess.DEVNULL)
+    box: dict = {}
+    error: list = []
+
+    def _pump() -> None:
+        try:
+            for i in range(total):
+                frame = _transform(base, *_motion(motion, i / max(1, total - 1)), size=size)
+                proc.stdin.write(frame.tobytes())
+            proc.stdin.close()
+        except Exception as exc:  # noqa: BLE001
+            error.append(type(exc).__name__)
+
+    def _read() -> None:
+        try:
+            box["out"] = proc.stdout.read()
+        except Exception as exc:  # noqa: BLE001
+            error.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=_pump, daemon=True),
+               threading.Thread(target=_read, daemon=True)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=180)
+    try:
+        proc.wait(timeout=30)
+    except Exception:  # noqa: BLE001
+        proc.kill()
+    data = box.get("out") or b""
+    if error or not data:
+        raise RuntimeError("ffmpeg rc=%s %s" % (proc.returncode, ",".join(str(e) for e in error)))
+    return data
+
+
+ASSET_DIR = Path(__file__).parent
+
+
+def prebuilt(key: str, ext: str = "webm") -> bytes | None:
+    """الملف الجاهز من مجلد stickers (اتعمل بره السيرفر عشان المعالج هنا ضعيف)."""
+    path = ASSET_DIR / ("sticker_%s.%s" % (key, ext))
+    try:
+        return path.read_bytes() if path.exists() else None
+    except OSError:
+        return None
 
 
 def sticker_bytes(key: str) -> tuple:
-    """(الصيغة، البايتس) — متحرك لو الإمكان، وإلا ثابت."""
+    """(الصيغة، البايتس): الملف الجاهز الأول، وبعده الترميز، وبعده الصورة الثابتة."""
+    data = prebuilt(key, "webm")
+    if data and 0 < len(data) <= MAX_VIDEO_BYTES:
+        return "video", data
     try:
         data = webm(key)
         if 0 < len(data) <= MAX_VIDEO_BYTES:
@@ -547,3 +615,11 @@ def fetch_emoji_ids(token: str, name: str) -> list:
     for item in (data.get("result") or {}).get("stickers") or []:
         out.append((item.get("emoji", ""), item.get("custom_emoji_id", "")))
     return out
+
+
+def kind_for_emoji(emoji: str) -> str:
+    """يرجّع نوع الستيكر من الإيموجي المسجّل في الباك."""
+    for kind, value in EMOJI.items():
+        if value == emoji:
+            return kind
+    return ""
