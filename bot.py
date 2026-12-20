@@ -3564,6 +3564,9 @@ async def _itunes_song(client, query: str) -> dict | None:
                 best_score = score
                 best = {"title": item.get("trackName") or query,
                         "artist": item.get("artistName") or "",
+                        "album": item.get("collectionName") or "",
+                        "cover": (item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"),
+                        "link": item.get("trackViewUrl") or "",
                         "url": url, "source": "itunes", "full": False,
                         "duration": int(item.get("trackTimeMillis") or 0) // 1000,
                         "preview": 30, "score": score}
@@ -3585,7 +3588,11 @@ async def _deezer_song(client, query: str) -> dict | None:
             score = _song_score(query, item.get("title") or "", artist)
             if score > best_score:
                 best_score = score
+                album = (item.get("album") or {})
                 best = {"title": item.get("title") or query, "artist": artist,
+                        "album": album.get("title") or "",
+                        "cover": album.get("cover_xl") or album.get("cover_big") or "",
+                        "link": item.get("link") or "",
                         "url": url, "source": "deezer", "full": False,
                         "duration": int(item.get("duration") or 0),
                         "preview": 30, "score": score}
@@ -3608,7 +3615,12 @@ async def _audius_song(client, query: str) -> dict | None:
             score = _song_score(query, item.get("title") or "", artist)
             if score > best_score:
                 best_score = score
+                art = (item.get("artwork") or {})
+                permalink = item.get("permalink") or ""
                 best = {"title": item.get("title") or query, "artist": artist,
+                        "album": item.get("album_name") or "",
+                        "cover": art.get("480x480") or art.get("150x150") or "",
+                        "link": ("https://audius.co" + permalink) if permalink.startswith("/") else permalink,
                         "url": f"https://api.audius.co/v1/tracks/{track_id}/stream?app_name=Sanad",
                         "source": "audius", "full": True,
                         "duration": int(item.get("duration") or 0), "score": score}
@@ -3640,6 +3652,8 @@ async def _archive_song(client, query: str) -> dict | None:
                     score = round(_song_score(query, doc.get("title") or "", "") - 0.4, 3)
                     if score >= 0.8:
                         return {"title": doc.get("title") or query, "artist": "",
+                                "album": "", "cover": "",
+                                "link": f"https://archive.org/details/{ident}",
                                 "url": f"https://archive.org/download/{ident}/{name}",
                                 "source": "archive", "full": True,
                                 "duration": int(float(f.get("length") or 0)), "score": score}
@@ -3662,34 +3676,122 @@ async def _song_search(query: str) -> tuple[list, int]:
     return found, elapsed
 
 
-async def _song_preview(query: str) -> dict | None:
-    """بيدور بأكتر من صيغة للطلب: زي ما هو، وبالاسم اللاتيني، وبالعنوان لوحده."""
+def _song_alts(seen: list, best: dict | None) -> list:
+    """أقرب ٣ نتايج مختلفة (عنوان + فنان) — بتظهر لما مفيش تطابق واثق."""
+    out, keys = [], set()
+    if best:
+        keys.add((_norm(best.get("title", "")), _norm(best.get("artist", ""))))
+    for item in sorted(seen, key=lambda r: r.get("score", 0), reverse=True):
+        key = (_norm(item.get("title", "")), _norm(item.get("artist", "")))
+        if key in keys or not key[0]:
+            continue
+        keys.add(key)
+        out.append(item)
+        if len(out) >= 3:
+            break
+    return out
+
+
+async def _song_preview(query: str) -> tuple[dict | None, list]:
+    """بيدور بأكتر من صيغة: زي ما هو، وبالاسم اللاتيني، وبالعنوان لوحده.
+
+    بيرجّع (أفضل نتيجة أو None، أقرب ٣ نتايج تانية).
+    """
     attempts = [("query", query)]
     latin = _latin_variant(query)
     if latin != query:
         attempts.append(("latin", latin))
-    best, best_kind, total_ms = None, "", 0
+    best, best_kind, total_ms, seen = None, "", 0, []
     for kind, attempt in attempts:
         found, elapsed = await _song_search(attempt)
         total_ms += elapsed
+        seen.extend(found)
         if found and (best is None or found[0]["score"] > best["score"]):
             best, best_kind = found[0], kind
         if best is not None and best["score"] >= 0.9:
             break
-    # العنوان لوحده آخر محاولة — بس لما اللي فوق ما جابش تطابق واثق
     title_only = _title_only(query)
     if (best is None or best["score"] < 0.5) and len(title_only) > 1 and title_only not in (query, latin):
         found, elapsed = await _song_search(title_only)
         total_ms += elapsed
+        seen.extend(found)
         if found and (best is None or found[0]["score"] > best["score"]):
             best, best_kind = found[0], "title_only"
+    alts = _song_alts(seen, best)
     if best is None:
-        log.info("SANAD_SONG search empty tries=%d ms=%d", len(attempts), total_ms)
-        return None
-    log.info("SANAD_SONG picked source=%s score=%.2f full=%s ms=%d dur=%d try=%s",
+        log.info("SANAD_SONG search empty tries=%d ms=%d alts=%d", len(attempts), total_ms, len(alts))
+        return None, alts
+    log.info("SANAD_SONG picked source=%s score=%.2f full=%s ms=%d dur=%d try=%s cover=%s",
              best["source"], best["score"], best.get("full"), total_ms,
-             best.get("duration", 0), best_kind)
-    return best
+             best.get("duration", 0), best_kind, bool(best.get("cover")))
+    return best, alts
+
+
+async def _send_song_card(message, track: dict) -> None:
+    """كارت الأغنية: الكفر + العنوان والفنان والألبوم + لينك رسمي."""
+    title = track.get("title") or ""
+    artist = track.get("artist") or ""
+    album = track.get("album") or ""
+    link = track.get("link") or ""
+    kind = "الملف كامل" if track.get("full") else "معاينة ٣٠ ثانية"
+    lines = [f"{title} — {artist}".strip(" —")]
+    if album:
+        lines.append("الألبوم: " + album)
+    lines.append(kind)
+    if link:
+        lines.append(link)
+    caption = "\n".join(lines)[:900]
+    cover = track.get("cover") or ""
+    if cover:
+        try:
+            await message.reply_photo(photo=cover, caption=caption)
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.info("song cover failed: %s", type(exc).__name__)
+    await _send(message, caption)
+
+
+async def _send_alt_songs(message, query: str, alts: list) -> None:
+    """مفيش تطابق واثق: ٣ نتايج أقرب بالنص واللينك."""
+    lines = [f"مفيش نتيجة مؤكدة لـ «{query}». أقرب {min(3, len(alts))}:"]
+    for i, item in enumerate(alts[:3], 1):
+        row = f"{i}) {item.get('title') or ''} — {item.get('artist') or ''}".strip(" —")
+        if item.get("album"):
+            row += f" ({item['album']})"
+        lines.append(row)
+        if item.get("link"):
+            lines.append(item["link"])
+    await _send(message, "\n".join(lines)[:3500])
+    log.info("SANAD_SONG alts=%d query_chars=%d", len(alts[:3]), len(query))
+
+
+async def _song_probe(items: list) -> tuple[int, bytes]:
+    """بروب داخلي: نفس مسار بحث الأغاني بالظبط، بيرجّع المخرجات نص."""
+    lines = []
+    for raw in items:
+        q = _song_query(raw) or raw
+        try:
+            track, alts = await _song_preview(q)
+        except Exception as exc:  # noqa: BLE001
+            lines.append("Q: " + raw)
+            lines.append("ERROR: %s" % type(exc).__name__)
+            continue
+        lines.append("Q: " + raw)
+        if track:
+            lines.append("PICK: %s — %s | album=%s | source=%s full=%s score=%.2f dur=%d" % (
+                track.get("title"), track.get("artist"), track.get("album") or "-",
+                track.get("source"), bool(track.get("full")), track.get("score", 0),
+                track.get("duration", 0)))
+            lines.append("cover=%s" % (track.get("cover") or "-"))
+            lines.append("link=%s" % (track.get("link") or "-"))
+        else:
+            lines.append("PICK: none")
+        for i, a in enumerate(alts[:3], 1):
+            lines.append("ALT%d: %s — %s | %s" % (i, a.get("title"), a.get("artist"),
+                                                   a.get("link") or "-"))
+    body = "\n".join(lines).encode("utf-8")
+    log.info("SANAD_SONGPROBE items=%d bytes=%d", len(items), len(body))
+    return 200, body
 
 
 async def _send_song(message, track: dict) -> bool:
@@ -5324,11 +5426,13 @@ async def _handle_video_song(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if len(query) < 2:
         await _send(message, "اكتب اسم الأغنية والمطرب؟")
         return
-    track = await _song_preview(query)
-    if track and track.get("score", 0) >= 0.5 and await _send_song(message, track):
-        if _private_pilot():
-            mem_remember(user.id, url, f"{track['title']} — {track['artist']}")
-        return
+    track, _alts = await _song_preview(query)
+    if track and track.get("score", 0) >= 0.5:
+        await _send_song_card(message, track)
+        if await _send_song(message, track):
+            if _private_pilot():
+                mem_remember(user.id, url, f"{track['title']} — {track['artist']}")
+            return
     pending = context.application.bot_data.setdefault("video_song_pending", {})
     now = time.monotonic()
     for uid in [uid for uid, row in pending.items() if now - row.get("at", 0) > 600]:
@@ -6580,10 +6684,15 @@ async def _handle_song(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
 
     bump(user.id, "searches")
     # ملف صوتي حقيقي: معاينة رسمية ٣٠ ثانية. ولو مفيش، لينك واحد بيشغّلها — مفيش قوايم منصات.
-    track = await _song_preview(query)
-    if track and await _send_song(message, track):
-        if _private_pilot():
-            mem_remember(user.id, text, f"{track['title']} — {track['artist']}")
+    track, alts = await _song_preview(query)
+    if track:
+        await _send_song_card(message, track)
+        if await _send_song(message, track):
+            if _private_pilot():
+                mem_remember(user.id, text, f"{track['title']} — {track['artist']}")
+            return
+    if alts:
+        await _send_alt_songs(message, query, alts)
         return
     found = _music_links(results)
     if not found:
@@ -10991,6 +11100,30 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body_out)))
             self.end_headers()
             self.wfile.write(body_out)
+            return
+
+        if path.rstrip("/") == "/songtest":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            qs = [q for q in (params.get("q") or []) if q.strip()][:6]
+            if not qs:
+                status, body = 400, b"q required"
+            else:
+                try:
+                    status, body = asyncio.run(_song_probe(qs))
+                except Exception as exc:  # noqa: BLE001
+                    status, body = 200, ("error=%s" % type(exc).__name__).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if path.rstrip("/") == "/fun":
