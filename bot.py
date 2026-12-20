@@ -10362,38 +10362,49 @@ async def _hotel_help(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
 
 async def _hotel_text(settings, text: str) -> str:
     city = _hotel_city(text)
-    query = ("فنادق %s أسعار حجز بكرة" % city) if city else "فنادق أسعار حجز"
-    results = []
-    try:
-        results = await web_search(settings, query)
-    except Exception as exc:  # noqa: BLE001
-        log.info("hotel search failed: %s", type(exc).__name__)
+    where = city or "مصر"
+    queries = [
+        "site:booking.com فنادق %s" % where,
+        "site:agoda.com فنادق %s" % where,
+        "فنادق %s أسعار حجز booking agoda" % where,
+    ]
     picks, seen = [], set()
-    for r in results:
-        host = urlparse(r.url).netloc.replace("www.", "")
-        if any(d in host for d in HOTEL_DOMAINS) and r.url not in seen:
+    for q in queries:
+        try:
+            results = await web_search(settings, q)
+        except Exception as exc:  # noqa: BLE001
+            log.info("hotel search failed: %s", type(exc).__name__)
+            continue
+        for r in results:
+            host = urlparse(r.url).netloc.replace("www.", "")
+            if not any(d in host for d in HOTEL_DOMAINS):
+                continue
+            if r.url in seen:
+                continue
             seen.add(r.url)
             picks.append(r)
-        if len(picks) >= 3:
-            break
-    if not picks:
-        for r in results[:6]:
-            if r.url not in seen:
-                seen.add(r.url)
-                picks.append(r)
             if len(picks) >= 3:
                 break
+        if len(picks) >= 3:
+            break
     lines = ["مش بقدر أحجز وأدفع، دي اللينكات تحجز منها في دقيقة:"]
-    if not picks:
-        lines = ["مش بقدر أحجز وأدفع. افتح Booking أو Agoda واكتب «فنادق %s» وهتلاقي المتاح بكرة."
-                 % (city or "المدينة")]
-    for i, r in enumerate(picks, 1):
-        price = _price_from(r.snippet)
-        row = "%d) %s" % (i, (r.title or "")[:80])
-        if price:
-            row += " — %s" % price
-        lines.append(row)
-        lines.append(r.url)
+    if picks:
+        for i, r in enumerate(picks[:3], 1):
+            price = _price_from(r.snippet)
+            row = "%d) %s" % (i, (r.title or "")[:80])
+            if price:
+                row += " — %s" % price
+            lines.append(row)
+            lines.append(r.url)
+    else:
+        q = urllib.parse.quote("فنادق %s" % where)
+        lines = [
+            "مش بقدر أحجز وأدفع، ومش لاقي نتايج أسعار موثوقة أقولها من غير ما أخترع.",
+            "دي لينكات بحث مباشرة على مواقع الحجز بتظهر المتاح بكرة:",
+            "https://www.booking.com/searchresults.ar.html?ss=" + urllib.parse.quote(where),
+            "https://www.agoda.com/ar-ar/search?textToSearch=" + urllib.parse.quote(where),
+            "https://www.google.com/travel/search?q=" + q,
+        ]
     log.info("SANAD_HOTEL city=%s picks=%d", city, len(picks))
     return "\n".join(lines)[:3500]
 
