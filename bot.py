@@ -1869,7 +1869,7 @@ START_INVITED = """مرحبا بك 👋
 بالعربي، بسرعة، ومجانًا.
 ابعت اللي في دماغك وأنا أبدأ."""
 
-HELP = """*اللي سند بيعمله:*
+HELP = """<b>اللي سند بيعمله:</b>
 • يجاوبك على أي سؤال بالعامية المصرية
 • يشرحلك درس أو يمتحنك — اشرحلي درس… / امتحني في…
 • يقرا ملف أو لينك ويلخصهولك — ابعت PDF أو لينك
@@ -1877,7 +1877,7 @@ HELP = """*اللي سند بيعمله:*
 • يرسم صورة من وصفك، ويترجم نص
 • ينظم يومك — تذكيرات /remind وملاحظات /note
 
-*أوامر سريعة:* /start /reset /id /reminders /notes /search"""
+<b>أوامر سريعة:</b> /start /reset /id /reminders /notes /search"""
 
 _INVITE_REFUSALS = {
     "bad_code": "الكود مش مظبوط. اتأكد منه وجرب تاني.",
@@ -3053,7 +3053,7 @@ LIVE_HINTS = (
 )
 
 
-HELP = """*اللي سند بيعمله:*
+HELP = """<b>اللي سند بيعمله:</b>
 • يجاوبك على أي سؤال بالعامية المصرية
 • يشرحلك درس أو يمتحنك — اشرحلي درس… / امتحني في…
 • يقرا ملف أو لينك ويلخصهولك — ابعت PDF أو لينك
@@ -3061,7 +3061,7 @@ HELP = """*اللي سند بيعمله:*
 • يرسم صورة من وصفك، ويترجم نص
 • ينظم يومك — تذكيرات /remind وملاحظات /note
 
-*أوامر سريعة:* /start /reset /id /reminders /notes /search"""
+<b>أوامر سريعة:</b> /start /reset /id /reminders /notes /search"""
 
 
 # ------------------------------------------------------------------ أدوات صغيرة
@@ -4538,32 +4538,32 @@ async def cmd_bizresume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _send(update.effective_message, "سند رجع يرد على حسابك.")
 
 
-MENU_TEXT = """*لوحة مميزات سند*
+MENU_TEXT = """<b>لوحة مميزات سند</b>
 
-💬 *المحادثة*: رد فوري بالعامية وبأي لغة، كل رسالة لوحدها، يفتكر المستخدم، ستيكرز.
+💬 <b>المحادثة</b>: رد فوري بالعامية وبأي لغة، كل رسالة لوحدها، يفتكر المستخدم، ستيكرز.
 
-📚 *للطلبة*: شرح درس، امتحان بإجابات، كروت مراجعة، حل مسائل خطوة بخطوة، جدول مذاكرة، صورة صفحة كتاب → نص وملخص وكروت وامتحان، تصحيح إنجليزي، سيرة ذاتية PDF.
+📚 <b>للطلبة</b>: شرح درس، امتحان بإجابات، كروت مراجعة، حل مسائل خطوة بخطوة، جدول مذاكرة، صورة صفحة كتاب → نص وملخص وكروت وامتحان، تصحيح إنجليزي، سيرة ذاتية PDF.
 
-📄 *الملفات*: PDF نص/بحث/تلخيص، Word وExcel وPowerPoint، تحليل Excel برسم، OCR.
+📄 <b>الملفات</b>: PDF نص/بحث/تلخيص، Word وExcel وPowerPoint، تحليل Excel برسم، OCR.
 
-🎨 *الصور*: تكبير وتنضيف وألوان وقص وفلاتر وواترمارك وتحويل صيغة، وتوليد صور بعلامة @sanad1_ai.
+🎨 <b>الصور</b>: تكبير وتنضيف وألوان وقص وفلاتر وواترمارك وتحويل صيغة، وتوليد صور بعلامة @sanad1_ai.
 
-🎬 *الوسائط*: تنزيل من تيك توك وإنستجرام وفيسبوك وX وبينترست وسناب، صوت MP3، جودات، موسيقى بغلاف ومعاينة وروابط.
+🎬 <b>الوسائط</b>: تنزيل من تيك توك وإنستجرام وفيسبوك وX وبينترست وسناب، صوت MP3، جودات، موسيقى بغلاف ومعاينة وروابط.
 
-🧰 *أدوات*: حاسبة، نسبة، وحدات، حساب فلوس، وقت الدول، طقس، عملة، QR، باسورد، عدّ كلمات، مؤقت، حاسبة عمر.
+🧰 <b>أدوات</b>: حاسبة، نسبة، وحدات، حساب فلوس، وقت الدول، طقس، عملة، QR، باسورد، عدّ كلمات، مؤقت، حاسبة عمر.
 
-🗂️ *تنظيم*: تذكيرات، ملاحظات وبحث فيها، بحث نت بمصدر، قراءة لينك ومراجعة موقع، ترجمة، زخرفة.
+🗂️ <b>تنظيم</b>: تذكيرات، ملاحظات وبحث فيها، بحث نت بمصدر، قراءة لينك ومراجعة موقع، ترجمة، زخرفة.
 
-🎮 *تسلية*: خمن الرقم، حجر ورقة مقص، ثقافة، كلمة من حروف، X-O.
+🎮 <b>تسلية</b>: خمن الرقم، حجر ورقة مقص، ثقافة، كلمة من حروف، X-O.
 
-🛡️ *للمالك*: تشغيل وإيقاف الميزات، دعوات بكوتة، حماية جروبات، طلبات التطوير."""
+🛡️ <b>للمالك</b>: تشغيل وإيقاف الميزات، دعوات بكوتة، حماية جروبات، طلبات التطوير."""
 
 MENU_WORDS = ("/menu", "المميزات", "مميزاتك")
 
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """لوحة المميزات: نص منظم بس، من غير أزرار."""
-    await _send(update.effective_message, MENU_TEXT)
+    await _send(update.effective_message, MENU_TEXT, html_mode=True)
     log.info("SANAD_MENU sent chars=%d", len(MENU_TEXT))
 
 
@@ -4582,6 +4582,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         update.effective_message,
         HELP.format(daily=settings.daily_msg_limit, files=settings.daily_file_limit,
                     search=settings.daily_search_limit, size=settings.max_file_mb),
+        html_mode=True,
     )
 
 
@@ -6697,7 +6698,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await _handle_link(update, context, link)
             return
         if _wants_menu(text):
-            await _send(message, MENU_TEXT)
+            await _send(message, MENU_TEXT, html_mode=True)
             log.info("SANAD_MENU sent chars=%d", len(MENU_TEXT))
             return
         if getattr(message.chat, "type", "") == "private" and _friend_wanted(text):
