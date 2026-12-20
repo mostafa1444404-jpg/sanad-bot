@@ -110,6 +110,86 @@ def reg_13_search_for_changing_facts() -> None:
     assert not bot._needs_search("اشرحلي درس الضوء"), "سؤال شرح اتحوّل لبحث"
 
 
+def reg_14_no_trailing_question() -> None:
+    """باج: كل رد بيخلص بسؤال زيادة («محتاج حاجة تانية؟»)."""
+    chat = bot.CHAT_SYSTEM
+    assert "ممنوع تختم بسؤال" in chat, "قاعدة منع السؤال في الآخر اتشالت"
+    assert "محتاج حاجة تانية؟" in chat, "المثال اللي بيمنع السؤال مش موجود"
+
+
+def reg_15_no_telling_user_to_search() -> None:
+    """باج: البوت بيقول للمستخدم «ابحث في مصادر» بدل ما يبحث هو."""
+    assert "ابحث في مصادر" in bot.CHAT_SYSTEM, "قاعدة منع الإحالة للبحث اتشالت"
+
+
+def reg_16_changing_numbers_need_source() -> None:
+    """باج: رقم متغير (سكان/سعر) من غير مصدر ولينك."""
+    chat = bot.CHAT_SYSTEM
+    assert "لازم يبقى معاه المصدر" in chat, "قاعدة مصدر الأرقام اتشالت"
+    assert "لينكه" in chat, "شرط اللينك اتشال"
+
+
+def reg_17_no_unrequested_offers() -> None:
+    """باج: اقتراح حجز/خدمة محدش طلبها."""
+    assert "ممنوع تعرض خدمات أو حجوزات" in bot.CHAT_SYSTEM, "قاعدة منع الاقتراح اتشالت"
+
+
+def reg_18_no_preamble() -> None:
+    """باج: مقدمة عن أهمية الموضوع قبل الفايدة."""
+    assert "ممنوع تفتح الرد بمقدمة" in bot.CHAT_SYSTEM, "قاعدة منع المقدمة اتشالت"
+
+
+def reg_19_forward_only_missing_features() -> None:
+    """باج: تحويل طلبات موجودة فعلًا (تنزيل/بحث) لصاحب البوت."""
+    assert bot.forward_wanted("اتصل بيا بكرة"), "الطلب الناقص مش بيتحوّل"
+    assert bot.forward_wanted("زود متابعين"), "طلب المتابعين مش بيتحوّل"
+    assert not bot.forward_wanted("نزّل الفيديو https://vt.tiktok.com/ZSGjMtWkp/"), "التنزيل بيتحوّل غلط"
+    assert not bot.forward_wanted("سعر الدولار كام"), "البحث بيتحوّل غلط"
+    assert not bot.forward_wanted("اشرحلي الضوء"), "الشرح بيتحوّل غلط"
+
+
+def reg_20_forward_reply_and_limit() -> None:
+    """باج: رد التحويل بيوعد بحاجة، أو من غير حد أقصى."""
+    assert bot.FORWARD_REPLY == "معلش، الحاجة دي مش قادر أعملها دلوقتي. بعتها لصاحب البوت وأكيد هيرد عليك."
+    assert bot.FORWARD_LIMIT_PER_HOUR == 10
+    assert "def forward_set" in SRC and "/forward" in SRC, "أمر إيقاف التحويل اتشال"
+
+
+def reg_21_dev_request_format_and_dedupe() -> None:
+    """باج: التحويل لصاحب البوت مش بصيغة «طلب تطوير»، أو بيبعت رسالة لكل تكرار."""
+    import tempfile
+
+    class U:
+        username = "tester"
+        id = 777
+
+    bot.init(tempfile.mkdtemp())
+    req_id, msg = bot._forward_text(U(), "اتصل بيا بكرة")
+    lines = msg.splitlines()
+    assert lines[0].startswith("طلب تطوير — "), f"العنوان مش بصيغة طلب تطوير: {lines[0]}"
+    assert lines[1] == "المستخدم: @tester", lines[1]
+    assert lines[2] == "نص الطلب: اتصل بيا بكرة", lines[2]
+    assert lines[3] == "رقم الطلب: " + req_id, lines[3]
+    assert len(lines) == 4, f"الرسالة فيها سطور زيادة: {len(lines)}"
+    same_id, again = bot._forward_text(U(), "اتصل  بيا   بكرة")
+    assert same_id == req_id, "نفس الطلب أخد رقم جديد"
+    assert again.splitlines()[0] == "طلب تطوير (اتكرر 2 مرات) — " + again.splitlines()[0].split("— ")[1], again.splitlines()[0]
+    other_id, _ = bot._forward_text(U(), "عايز ميزة تانية خالص")
+    assert other_id != req_id, "طلب مختلف أخد نفس الرقم"
+    assert "dev_requests" in SRC, "جدول الطلبات اتشال"
+
+
+def reg_22_warm_examples_cover_thanks() -> None:
+    """باج: «ربنا يكرمك» بيرد بسؤال مهمة («تسلم، محتاج إيه؟») بدل رد دافي."""
+    chat = bot.CHAT_SYSTEM
+    assert "«ربنا يكرمك» → «وإياك يا رب" in chat, "مثال «ربنا يكرمك» اتشال"
+    assert "«العفو» → «دايمًا في خدمتك" in chat, "مثال «العفو» اتشال"
+    for bad in ("محتاج إيه؟", "محتاج حاجة؟"):
+        for line in chat.splitlines():
+            if "→" in line and bad in line:
+                raise AssertionError("مثال دافي بيرد بسؤال: " + line)
+
+
 TESTS = [
     reg_01_no_clarification_question,
     reg_02_no_repeated_fixed_block,
@@ -124,6 +204,15 @@ TESTS = [
     reg_11_no_cookies,
     reg_12_welcome_is_the_approved_one,
     reg_13_search_for_changing_facts,
+    reg_14_no_trailing_question,
+    reg_15_no_telling_user_to_search,
+    reg_16_changing_numbers_need_source,
+    reg_17_no_unrequested_offers,
+    reg_18_no_preamble,
+    reg_19_forward_only_missing_features,
+    reg_20_forward_reply_and_limit,
+    reg_21_dev_request_format_and_dedupe,
+    reg_22_warm_examples_cover_thanks,
 ]
 
 
