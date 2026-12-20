@@ -10050,6 +10050,7 @@ def _forward_mirror(req_id: str, fp: str, ts: str, who: str, text_raw: str, coun
 def _forward_store(user, request_text: str) -> tuple[str, int, str, str]:
     """يسجل الطلب ويرجّع (رقم الطلب، كام مرة اتطلب، رسالة المالك، تاريخ أول طلب)."""
     _forward_table()
+    request_text = _forward_clean(request_text)
     fp = _forward_norm(request_text)
     who = ("@" + user.username) if getattr(user, "username", None) else "بدون يوزرنيم"
     conn = None
