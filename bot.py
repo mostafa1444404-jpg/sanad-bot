@@ -10244,6 +10244,13 @@ async def _friend_help(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
     settings = _settings(context)
     message = update.effective_message
     user = update.effective_user
+    body, buttons = await _friend_text(settings, text, user)
+    await _send(message, body, reply_markup=buttons)
+    log.info("SANAD_FRIEND reply_chars=%d buttons=%s", len(body), bool(buttons))
+
+
+async def _friend_text(settings, text: str, user):
+    """بيرجّع (نص الرد، أزرار أو None) — نفس اللي بيتبعت للمستخدم بالظبط."""
     draft = ""
     try:
         reply = await chat(settings, FRIEND_SYSTEM, [], text[:500], max_tokens=220)
@@ -10266,9 +10273,9 @@ async def _friend_help(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
     elif target:
         lines.append("مش معايا إن @%s كلّم البوت قبل كده، فمش أقدر أبعتله من نفسي. "
                      "اللينك فوق يفتحلك المشاركة وتبعتها بنفسك." % target.group(1))
-    await _send(message, "\n".join(lines)[:3500], reply_markup=buttons)
-    log.info("SANAD_FRIEND draft_chars=%d target=%s known=%s",
-             len(draft), bool(target), bool(target_id))
+    else:
+        lines.append("دوس على اللينك، اختار الشخص، وابعت في ثانية.")
+    return "\n".join(lines)[:3500], buttons
 
 
 async def on_friend_send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -10409,7 +10416,7 @@ def _devreq_rows(limit: int = 30) -> list:
                 for r in cur.fetchall():
                     rows.append({"req_id": str(r[0]), "ts": str(r[1]), "user": str(r[2]),
                                  "count": int(r[3] or 1), "status": str(r[4] or "new"),
-                                 "note": str(r[5] or ""), "text": str(r[6] or "")})
+                                 "note": str(r[5] or ""), "text": _forward_clean(str(r[6] or ""))})
             return rows
         except Exception as exc:  # noqa: BLE001
             log.warning("SANAD_DEVREQ list_error=%s", type(exc).__name__)
@@ -10427,7 +10434,7 @@ def _devreq_rows(limit: int = 30) -> list:
                                 (limit,)).fetchall():
                 rows.append({"req_id": str(r["req_id"]), "ts": str(r["ts"]), "user": str(r["user_tag"]),
                              "count": int(r["count"] or 1), "status": str(r["status"] or "new"),
-                             "note": str(r["note"] or ""), "text": str(r["text_raw"] or "")})
+                             "note": str(r["note"] or ""), "text": _forward_clean(str(r["text_raw"] or ""))})
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_DEVREQ local_list_error=%s", type(exc).__name__)
     return rows
@@ -11546,7 +11553,16 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 if chat_type != "private":
                     out.append("A: [جروب — مفيش تحويل ولا بدائل]")
                     continue
-                if _call_wanted(text):
+                if _friend_wanted(text):
+                    try:
+                        class _U:
+                            id = int((params.get("uid") or ["5550001"])[0] or 5550001)
+                        fbody, fbuttons = asyncio.run(_friend_text(load(), text, _U()))
+                        out.append("A: " + fbody)
+                        out.append("buttons=%s" % bool(fbuttons))
+                    except Exception as exc:  # noqa: BLE001
+                        out.append("A: error=%s" % type(exc).__name__)
+                elif _call_wanted(text):
                     out.append("A: " + CALL_REPLY)
                 elif _hotel_wanted(text):
                     try:
