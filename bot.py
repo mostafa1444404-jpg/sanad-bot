@@ -3762,6 +3762,11 @@ async def _song_preview(query: str) -> tuple[dict | None, list]:
         seen.extend(found)
         if found and (best is None or found[0]["score"] > best["score"]):
             best, best_kind = found[0], "title_only"
+    if (best is not None and best_kind == "title_only" and _query_aliases(query)
+            and best["score"] < 0.9):
+        # الطلب فيه فنان معروف والنتيجة جاية من العنوان لوحده: دي غالبًا أغنية تانية
+        log.info("SANAD_SONG rejected title_only score=%.2f", best["score"])
+        best = None
     alts = _song_alts(seen, best)
     if best is None:
         log.info("SANAD_SONG search empty tries=%d ms=%d alts=%d", len(attempts), total_ms, len(alts))
