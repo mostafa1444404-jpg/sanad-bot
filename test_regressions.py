@@ -150,7 +150,7 @@ def reg_19_forward_only_missing_features() -> None:
 
 def reg_20_forward_reply_and_limit() -> None:
     """باج: رد التحويل بيوعد بحاجة، أو من غير حد أقصى."""
-    assert bot.FORWARD_REPLY == "معلش، الحاجة دي مش قادر أعملها دلوقتي. بعتها لصاحب البوت وأكيد هيرد عليك."
+    assert bot.FORWARD_REPLY == "معلش، الحاجة دي مش قادر أعملها دلوقتي. هبلّغ صاحب البوت بطلبك عشان يظبطها."
     assert bot.FORWARD_LIMIT_PER_HOUR == 10
     assert "def forward_set" in SRC and "/forward" in SRC, "أمر إيقاف التحويل اتشال"
 
@@ -190,6 +190,257 @@ def reg_22_warm_examples_cover_thanks() -> None:
                 raise AssertionError("مثال دافي بيرد بسؤال: " + line)
 
 
+def reg_23_no_undefined_awaited_handler() -> None:
+    """باج: هاندلر بيتنادى بـ await ومش معرّف خالص (NameError وقت الاستخدام).
+
+    حصل مع forward_request: البلوك اللي بيعرّفه اتمسح وهو لسه بيتنادى.
+    """
+    import ast
+
+    tree = ast.parse(SRC)
+    defined = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defined.add(node.name)
+            for arg in node.args.args + node.args.kwonlyargs + node.args.posonlyargs:
+                defined.add(arg.arg)
+            if node.args.vararg:
+                defined.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                defined.add(node.args.kwarg.arg)
+        elif isinstance(node, ast.ClassDef):
+            defined.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            defined.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                defined.add(alias.asname or alias.name.split(".")[0])
+    missing = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Await):
+            call = node.value
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                if call.func.id not in defined:
+                    missing.add(call.func.id)
+    assert not missing, "هاندلر بيتنادى ومش معرّف: " + ", ".join(sorted(missing))
+    assert callable(bot.forward_request), "forward_request مش موجود"
+
+
+def reg_24_repeat_request_updates_one_message() -> None:
+    """باج: نفس الطلب لما يتكرر يبعت رسالة جديدة للمالك بدل ما يحدّث نفس الرسالة."""
+    import asyncio
+    import tempfile
+
+    class U:
+        username = "tester"
+        id = 778
+
+    sent, edited = [], []
+
+    class B:
+        async def send_message(self, chat_id, text):
+            sent.append(text)
+
+            class M:
+                message_id = 900 + len(sent)
+            return M()
+
+        async def edit_message_text(self, chat_id, message_id, text):
+            edited.append((message_id, text))
+
+    bot.init(tempfile.mkdtemp())
+    bot.forward_set(True)
+    reply = asyncio.run(bot.forward_request(B(), U(), "احجز فندق بكرة"))
+    assert reply == bot.FORWARD_REPLY
+    assert len(sent) == 1 and not edited, "أول طلب مبعتش رسالة واحدة"
+    asyncio.run(bot.forward_request(B(), U(), "احجز فندق بكرة"))
+    assert len(sent) == 1, "التكرار بعت رسالة جديدة"
+    assert len(edited) == 1 and "اتكرر 2 مرات" in edited[0][1], "التكرار محدّثش الرسالة بالعدد"
+
+
+def reg_25_forward_privacy() -> None:
+    """باج: التحويل بيقول للمستخدم حاجة غير اللي بيحصل، أو بيبعت رقم تليفون، أو بيشتغل في جروبات."""
+    assert "هبلّغ صاحب البوت بطلبك" in bot.FORWARD_REPLY, "رد التحويل مش بيقول للمستخدم إنه هيتبلغ"
+    cleaned = bot._forward_clean("كلمني على 01012345678 أو +20 100 123 4567 بكرة")
+    assert "01012345678" not in cleaned and "1234567" not in cleaned, "رقم تليفون عدّى: " + cleaned
+    assert "بكرة" in cleaned, "النص نفسه اتشال مع الرقم"
+    assert 'forward_wanted(text) and getattr(message.chat, "type", "") == "private"' in SRC, "التحويل مش محصور في المحادثة الخاصة"
+    privacy = bot.PRIVACY
+    for word in ("طلبات التطوير", "اليوزرنيم", "/forward off"):
+        assert word in privacy, "/privacy مش بيشرح: " + word
+    import tempfile
+
+    class U2:
+        username = "tester"
+        id = 780
+
+    bot.init(tempfile.mkdtemp())
+    _, body = bot._forward_text(U2(), "كلمني على 01098765432 بكرة")
+    assert "01098765432" not in body, "رقم تليفون اتخزن/اتعرض"
+    assert all("01098765432" not in r["text"] for r in bot._devreq_rows()), "الرقم اتخزن في الجدول"
+
+
+def reg_26_song_card_and_alts() -> None:
+    """باج: الأغنية بتوصل من غير كفر ولا ألبوم ولا لينك، أو مفيش بدائل لما مفيش تطابق."""
+    for name in ("_send_song_card", "_send_alt_songs", "_song_alts"):
+        assert hasattr(bot, name), "دالة ناقصة: " + name
+    seen = [
+        {"title": "تملي معاك", "artist": "عمرو دياب", "score": 0.9, "link": "a"},
+        {"title": "تملي معاك", "artist": "عمرو دياب", "score": 0.85, "link": "a2"},
+        {"title": "نور العين", "artist": "عمرو دياب", "score": 0.4, "link": "b"},
+        {"title": "كفر", "artist": "حد تاني", "score": 0.3, "link": "c"},
+        {"title": "حاجة رابعة", "artist": "حد تالت", "score": 0.2, "link": "d"},
+    ]
+    alts = bot._song_alts(seen, seen[0])
+    assert len(alts) <= 3, "أكتر من 3 بدائل"
+    assert all(a["link"] != "a" for a in alts), "الأصل رجع في البدائل"
+    links = [a["link"] for a in alts]
+    assert "a2" not in links, "نفس الأغنية من مصدر تاني رجعت كبديل"
+    assert len(set(links)) == len(links), "البدائل فيها تكرار"
+    for field in ("cover", "album", "link"):
+        assert ('"%s":' % field) in SRC, "المصادر مش بترجّع " + field
+    assert "reply_photo(photo=cover" in SRC, "الكفر مش بيتبعت"
+
+
+def reg_27_arabic_title_finds_latin_track() -> None:
+    """باج: طلب عربي لعنوان مكتوب لاتيني (ترانسليتريشن) بيرجّع أغنية تانية للفنان."""
+    q = "عمرو دياب تملي معاك"
+    right = bot._song_score(q, "Tamly Maak", "Amr Diab")
+    wrong = bot._song_score(q, "Khatfoony (feat. Jana Diab)", "Amr Diab")
+    assert right > wrong, "الترانسليتريشن مش بيغلب: right=%s wrong=%s" % (right, wrong)
+    assert right >= 0.9, "مطابقة العنوان ضعيفة: %s" % right
+    good = bot._song_score("محمد منير عيونها", "Oyounha", "Mohamed Mounir")
+    bad = bot._song_score("محمد منير عيونها", "خدوا منى نور عيونى", "محمد الرفاعي")
+    assert good >= 0.9, "عيونها مش متطابقة: %s" % good
+    assert bad < 0.5, "فنان تاني بنفس الاسم الأول عدّى: %s" % bad
+    assert bot._song_score("Coldplay Yellow", "Yellow", "Coldplay") >= 0.7, "الإنجليزي اتأثر"
+    junk = bot._song_score("محمد منير عيونها", "اغنية_تركية_حماسية_مشهوره_يبحث_عنها_الملايين", "Sakiba")
+    assert junk < 0.5, "نتيجة عشوائية بنفس الحروف عدّت: %s" % junk
+
+
+def reg_28_dev_request_status() -> None:
+    """باج: طلبات التطوير من غير حالة، أو أوامر المالك مش محمية."""
+    import tempfile
+
+    class U:
+        username = "tester"
+        id = 779
+
+    bot.init(tempfile.mkdtemp())
+    bot._forward_text(U(), "اعمل مكالمة لصاحبي")
+    bot._forward_text(U(), "احجز فندق بكرة")
+    rows = bot._devreq_rows()
+    assert len(rows) == 2, "الطلبات مش متسجلة"
+    assert all(r["status"] == "new" for r in rows), "الحالة الافتراضية مش new"
+    assert bot._devreq_set("D1", "done"), "تغيير الحالة فشل"
+    assert not bot._devreq_set("D9", "done"), "طلب مش موجود رجع نجاح"
+    assert not bot._devreq_set("D1", "مرفوض"), "حالة غير معروفة اتقبلت"
+    bot._devreq_set("D2", "rejected", "محتاج مفتاح مدفوع")
+    report = bot._devreq_report(bot._devreq_rows())
+    assert "اتعمل" in report and "مرفوض" in report and "محتاج مفتاح مدفوع" in report, report
+    for cmd in ("cmd_devreqs", "cmd_devdone", "cmd_devreject"):
+        assert hasattr(bot, cmd), "أمر ناقص: " + cmd
+        assert inspect.iscoroutinefunction(getattr(bot, cmd)), cmd + " مش async"
+        start = SRC.index("async def %s(" % cmd)
+        assert "_is_owner" in SRC[start:start + 600], cmd + " مش محمي للمالك بس"
+    assert 'CommandHandler("devreqs", cmd_devreqs)' in SRC, "/devreqs مش متسجل"
+
+
+def reg_29_call_and_hotel_alternatives() -> None:
+    """باج: طلب مكالمة بيترد عليه بوعد مكالمة، أو طلب حجز فندق من غير لينكات حقيقية."""
+    assert "مش بقدر أتصل بالتليفون" in bot.CALL_REPLY, bot.CALL_REPLY
+    assert "تحب أكتبلك الرسالة" in bot.CALL_REPLY, "مفيش عرض بكتابة الرسالة"
+    assert bot._call_wanted("اعمل مكالمة لصاحبي وقوله إني هتأخر")
+    assert bot._call_wanted("كلمني تليفون")
+    assert not bot._call_wanted("اكتبلي رسالة لصاحبي")
+    assert bot._hotel_wanted("احجز فندق في الاسكندرية بكرة")
+    assert bot._hotel_city("احجز فندق في الاسكندرية بكرة") == "الاسكندرية"
+    assert bot._is_yes("أيوه") and bot._is_yes("تمام اكتب") and not bot._is_yes("لا")
+    assert bot._price_from("غرفة من 1200 جنيه في الليلة") == "1200 جنيه"
+    assert bot._price_from("احجز الان") == "", "سعر متخترع من غير نص"
+    assert "مش بقدر أحجز وأدفع" in SRC, "رد الحجز مش بيقول الحقيقة"
+    assert "_hotel_text" in SRC and "/route" in SRC
+    start = SRC.index("async def _hotel_text(")
+    chunk = SRC[start:start + 2400]
+    assert "site:booking.com" in chunk and "site:agoda.com" in chunk, "البحث مش مستهدف"
+    assert "booking.com/searchresults" in chunk, "مفيش بديل لينكات بحث"
+    assert "مش لاقي نتايج أسعار موثوقة" in chunk, "مفيش اعتراف لما مفيش نتايج"
+
+
+def reg_30_friend_send() -> None:
+    """باج: البوت بيبعت لحد من غير ضغطة، أو بيوعد بإرسال مباشر لشخص مش معروف."""
+    assert bot._friend_wanted("ابعت لصاحبي وقوله إني هتأخر")
+    link = bot._friend_link("هتأخر عليك شوية")
+    assert link.startswith("https://t.me/share/url?url=&text="), link
+    assert " " not in link, "اللينك فيه مسافات مش مشفرة"
+    for name in ("_friend_help", "_friend_text", "on_friend_send", "_user_by_username"):
+        assert hasattr(bot, name), "ناقص: " + name
+    assert 'CallbackQueryHandler(on_friend_send, pattern=r"^fsend' in SRC, "زرار الإرسال مش متسجل"
+    start = SRC.index("async def on_friend_send(")
+    chunk = SRC[start:start + 900]
+    assert 'query.from_user.id != row["from"]' in chunk, "الزرار مش مربوط بصاحبه"
+    assert "_friend_drafts.pop(token" in chunk, "الزرار مش بيتنفذ مرة واحدة"
+
+
+def reg_31_menu_board() -> None:
+    """باج: /menu بيرد بلوحة ناقصة أو بأزرار."""
+    menu = bot.MENU_TEXT
+    whole = menu + bot.MENU_TEXT_2
+    assert len(menu) < 4000 and len(bot.MENU_TEXT_2) < 4000, "جزء أطول من حد تيليجرام"
+    for section in ("المحادثة", "للطلبة", "الملفات", "الصور", "الوسائط", "أدوات", "تنظيم", "تسلية", "الجروبات"):
+        assert section in whole, "قسم ناقص: " + section
+    assert "للمالك" not in whole, "قسم المالك رجع للوحة"
+    for item in ("كروت مراجعة", "واترمارك", "MP3", "QR", "حاسبة عمر", "زخرفة", "X-O", "الجروبات"):
+        assert item in whole, "بند ناقص: " + item
+    assert "طلبات التطوير" not in whole, "بند المالك لسه في اللوحة"
+    assert bot._wants_menu("/menu") and bot._wants_menu("المميزات") and bot._wants_menu("مميزاتك")
+    assert not bot._wants_menu("مميزات الأندرويد الجديدة"), "كلمة عادية بتفتح اللوحة"
+    start = SRC.index("async def cmd_menu(")
+    assert "reply_markup" not in SRC[start:start + 300], "اللوحة فيها أزرار"
+    assert 'CommandHandler("menu", cmd_menu)' in SRC, "/menu مش متسجل"
+    # ماركداون من غير parse_mode = نجوم ظاهرة للمستخدم
+    assert "*" not in menu, "اللوحة فيها نجوم ماركداون هتظهر للمستخدم"
+    assert "*" not in bot.HELP, "/help فيه نجوم ماركداون هتظهر للمستخدم"
+    assert "_send(update.effective_message, MENU_TEXT, html_mode=True)" in SRC, "اللوحة مش بتتبعت HTML"
+    assert "_send(message, MENU_TEXT, html_mode=True)" in SRC, "اللوحة (مسار النص) مش HTML"
+    assert "_send(message, MENU_TEXT_2, html_mode=True)" in SRC, "الجزء التاني مش بيتبعت"
+    part2 = bot.MENU_TEXT_2
+    assert "اكتب اسم أي حاجة من دي وهتشتغل." in part2, "السطر الأخير ناقص"
+    assert part2.rstrip().endswith("وهتشتغل."), "السطر الأخير مش آخر حاجة"
+    assert "*" not in part2, "نجوم في الجزء التاني"
+    # عنوان القسم في سطر لوحده وتحته سطر واحد
+    for part in (menu, part2):
+        lines = [ln for ln in part.splitlines() if ln.strip()]
+        for i, ln in enumerate(lines):
+            if ln.startswith(("💬", "📚", "📄", "🎨", "🎬", "🧰", "🗂️", "🎮", "🛡️")):
+                assert "<b>" in ln and ln.endswith("</b>"), "عنوان مش بولد في سطر لوحده: " + ln
+                assert i + 1 < len(lines) and not lines[i + 1].startswith("💬"), "مفيش سطر تحت العنوان"
+        assert "\n\n\n" not in part, "فراغات زيادة"
+    # لو تيليجرام رفض HTML، الوسوم لازم تتشال قبل الإرسال العادي
+    start = SRC.index("async def _send(message")
+    assert 're.sub(r"</?[a-zA-Z][^>]*>", "", text)' in SRC[start:start + 900], "مفيش تنظيف للوسوم عند الرجوع لنص عادي"
+
+
+def reg_32_currency_phrasings() -> None:
+    """باج: سؤال سعر العملة بيروح للموديل بأرقام من دماغه بدل سعر حي بمصدر."""
+    import sanad_tools as tools_mod
+
+    cases = {
+        "بكام الدولار": (1.0, "USD", "EGP"),
+        "سعر الدولار النهاردة": (1.0, "USD", "EGP"),
+        "الدولار بكام": (1.0, "USD", "EGP"),
+        "100 دولار كام جنيه": (100.0, "USD", "EGP"),
+        "بكام اليورو": (1.0, "EUR", "EGP"),
+        "كام جنيه في الدولار": (1.0, "USD", "EGP"),
+    }
+    for text, want in cases.items():
+        got = tools_mod.currency_query(text)
+        assert got == want, "%s -> %s (المتوقع %s)" % (text, got, want)
+    assert tools_mod.currency_query("ازيك يا صاحبي") is None, "سؤال عادي اتحوّل لتحويل عملة"
+    # لازم يكون فيه دليل حي على المسار ده من بروب /route
+    assert "tool-currency" in SRC, "/route مبيغطيش مسار سعر العملة"
+
+
 TESTS = [
     reg_01_no_clarification_question,
     reg_02_no_repeated_fixed_block,
@@ -213,6 +464,16 @@ TESTS = [
     reg_20_forward_reply_and_limit,
     reg_21_dev_request_format_and_dedupe,
     reg_22_warm_examples_cover_thanks,
+    reg_23_no_undefined_awaited_handler,
+    reg_24_repeat_request_updates_one_message,
+    reg_25_forward_privacy,
+    reg_26_song_card_and_alts,
+    reg_27_arabic_title_finds_latin_track,
+    reg_28_dev_request_status,
+    reg_29_call_and_hotel_alternatives,
+    reg_30_friend_send,
+    reg_31_menu_board,
+    reg_32_currency_phrasings,
 ]
 
 
