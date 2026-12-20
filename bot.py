@@ -309,6 +309,7 @@ def today_ar() -> str:
 CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاحبك مصري.
 
 - اتكلم عامية مصرية بس، زي الصاحب. ممنوع فصحى رسمية وممنوع أسلوب روبوت.
+- اللغة = لغة اللي بيكلمك: لو كتب إنجليزي رد إنجليزي بنفس القصر والوضوح (مش ترجمة حرفية للعامية)، ولو كتب عربي رد عامية مصرية. ممنوع تخلط لغتين في نفس الرد، وممنوع ترد عربي على حد كتب إنجليزي.
 - أسلوب سند = أسلوب صاحب البوت بالظبط:
   • عامية مصرية، جمل قصيرة، مباشر.
   • ادخل في الموضوع على طول — مفيش مقدمة ولا «أهلاً وسهلاً» ولا «بالتأكيد».
@@ -1271,6 +1272,13 @@ def _pg_dsn() -> str:
 def _pg_connect():
     import psycopg
     return psycopg.connect(_pg_dsn(), connect_timeout=10)
+
+
+def _pg_err(exc: Exception) -> str:
+    """نوع الخطأ وأول سطر منه بعد شيل أي حاجة شكلها بيانات اتصال أو سر."""
+    text = (str(exc) or "").splitlines()[0] if str(exc) else ""
+    text = re.sub(r"(?i)(postgres(ql)?://\S+|\S+@\S+|password=\S+)", "***", text)
+    return "%s %s" % (type(exc).__name__, text[:100])
 
 
 def _invite_pg_ready() -> bool:
@@ -3391,6 +3399,7 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE, requires_mod
                         touch_user(user.id, user.username, user.first_name)
                         await _tell_issuer(context, outcome, update.effective_user)
                         await _send(message, START_INVITED)
+                        await _send(message, FIRST_LOOK)
                         return False
                     await _send(message, _invite_refusal(outcome["reason"]))
                     return False
@@ -4447,6 +4456,21 @@ PRIVACY = """رسايلك بتتبعت لمزوّد ذكاء اصطناعي عش
 
 # ------------------------------------------------------------------ الأوامر
 
+FIRST_LOOK = """٣ حاجات سند بيعملها ومش هتلاقيها في بوت عربي:
+١) نزّل فيديو أو صوت من تيك توك وإنستجرام — ابعت لينك الفيديو زي ما هو.
+٢) ملفاتك: PDF وWord وExcel — لخص، ابحث، حوّل، واقرأ نص من صورة.
+٣) احمِ جروبك من اللينكات والسبام: /protect
+
+جرّب دي (انسخها وابعت زي ما هي):
+• ابعت لينك فيديو تيك توك زي ما هو
+• ابعت صورة فيها كلام
+• لخصلي ده: (وحط اللينك مكانها)
+• الطقس في كفر الشيخ بكرة
+• راقب سعر الدهب
+
+القايمة الكاملة بكل المميزات: /menu"""
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     user = update.effective_user
@@ -4461,6 +4485,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 touch_user(user.id, user.username, user.first_name)
                 await _tell_issuer(context, outcome, update.effective_user)
                 await _send(message, START_INVITED)
+                await _send(message, FIRST_LOOK)
                 return
             await _send(message, _invite_refusal(outcome["reason"]))
             return
@@ -4470,6 +4495,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # في وضع الدعوات بنعرض الأمثلة اللي اتأكدت بس
     # الترحيب المعتمد الوحيد — نفس النص في كل الأوضاع (الباب المفتوح أو الدعوات)
     await _send(message, START_INVITED)
+    await _send(message, FIRST_LOOK)
 
 
 _ADMIT_BUFFER: dict[int, list] = {}
@@ -6481,7 +6507,7 @@ def _persona_custom_table() -> bool:
         _PERSONA_CUSTOM_READY = True
         return True
     except Exception as exc:  # noqa: BLE001
-        log.warning("SANAD_PERSONA table failed: %s", type(exc).__name__)
+        log.warning("SANAD_PERSONA table failed: %s", _pg_err(exc))
         return False
 
 
@@ -6783,8 +6809,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             p_city = None
         if p_city is not None:
             p_city = await _resolve_city(user.id, p_city, "القاهرة")
+            _plang = "en" if _is_en(text) else "ar"
             prayer_reply = await _with_progress(message, "بجيب مواقيت الصلاة…",
-                                                lambda: tool_prayer(p_city))
+                                                lambda: tool_prayer(p_city, _plang))
             if prayer_reply:
                 await _send(message, prayer_reply)
                 if "مش لاقي مدينة" not in prayer_reply:
@@ -6796,7 +6823,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:  # noqa: BLE001
             gold_ask = False
         if gold_ask:
-            gold_reply = await _with_progress(message, "بجيب سعر الدهب…", tool_gold)
+            _glang = "en" if _is_en(text) else "ar"
+            gold_reply = await _with_progress(message, "بجيب سعر الدهب…",
+                                              lambda: tool_gold(_glang))
             if gold_reply:
                 await _send(message, gold_reply)
             bump(user.id, "msgs")
@@ -6844,7 +6873,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             assumed = not city_name(city)
             city = await _resolve_city(user.id, city, "القاهرة")
             city = city or "القاهرة"
-            weather_reply = await _with_progress(message, "بجيب الطقس…", lambda: tool_weather(city))
+            _wlang = "en" if _is_en(text) else "ar"
+            weather_reply = await _with_progress(message, "بجيب الطقس…",
+                                                 lambda: tool_weather(city, _wlang))
             if weather_reply:
                 if assumed and "مش لاقي مدينة" not in weather_reply:
                     weather_reply += "\n(حسبت القاهرة — لو عايز مدينة تانية اكتب: الطقس في ...)"
@@ -8804,7 +8835,7 @@ def _remind_pg() -> bool:
         _REMIND_PG_READY = True
         return True
     except Exception as exc:  # noqa: BLE001
-        log.warning("SANAD_REMIND table failed: %s", type(exc).__name__)
+        log.warning("SANAD_REMIND table failed: %s", _pg_err(exc))
         return False
 
 
@@ -10194,6 +10225,14 @@ _CITY_CACHE: dict = {}
 _CITY_TABLE_READY = False
 
 
+def _is_en(text: str) -> bool:
+    """الرسالة إنجليزي؟ (حروف لاتينية ومفيش أي عربي)."""
+    text = text or ""
+    if re.search(r"[\u0600-\u06ff]", text):
+        return False
+    return bool(re.search(r"[A-Za-z]{2}", text))
+
+
 def city_name(raw: str) -> str:
     """بينضّف اسم المدينة: يشيل أدوات الاستفهام وكلمات الوقت ولقب المحافظة."""
     words = []
@@ -10308,7 +10347,8 @@ async def _resolve_city(user_id: int, raw: str, fallback: str = "") -> str:
 
 PRAYER_KEYS = ("مواقيت الصلاه", "مواعيد الصلاه", "اوقات الصلاه", "وقت الصلاه",
                "امتي الاذان", "الاذان", "اذان",
-               "الصلاه فين", "صلاه فين", "الصلاه امتي", "صلاه امتي")
+               "الصلاه فين", "صلاه فين", "الصلاه امتي", "صلاه امتي",
+               "prayer times", "prayer time", "salah times", "salat times", "adhan", "azan")
 PRAYER_NAMES = (("Fajr", "الفجر"), ("Dhuhr", "الظهر"), ("Asr", "العصر"),
                 ("Maghrib", "المغرب"), ("Isha", "العشاء"))
 PRAYER_ALERT_KEYS = ("نبهني قبل الاذان", "نبهني قبل الصلاه", "تنبيه الصلاه", "تنبيه الاذان",
@@ -10320,6 +10360,9 @@ def prayer_city(text: str):
     flat = _flat(text)
     if not any(key in flat for key in PRAYER_KEYS):
         return None
+    if _is_en(text):
+        found = re.search(r"(?:in|at|for)\s+([A-Za-z][A-Za-z .\-']{1,40})", text or "")
+        return city_name(found.group(1)) if found else ""
     return city_name(_place_after(text, PRAYER_KEYS))
 
 
@@ -10405,6 +10448,16 @@ def _next_prayer(info: dict):
     return best
 
 
+def prayer_text_en(info: dict) -> str:
+    lines = ["Prayer times today in %s:" % info.get("label")]
+    lines += ["%s %s" % (name, hhmm) for name, hhmm in info.get("times") or []]
+    nxt = _next_prayer(info)
+    if nxt:
+        lines.append("Next: %s in %d minutes." % (nxt[0], max(1, nxt[2] // 60)))
+    lines.append("(Source: Aladhan)")
+    return "\n".join(lines)
+
+
 def prayer_text(info: dict) -> str:
     lines = ["مواقيت الصلاة النهاردة في %s:" % info.get("label")]
     lines += ["%s %s" % (name, hhmm) for name, hhmm in info.get("times") or []]
@@ -10416,8 +10469,11 @@ def prayer_text(info: dict) -> str:
     return "\n".join(lines)
 
 
-async def tool_prayer(city: str) -> str:
+async def tool_prayer(city: str, lang: str = "ar") -> str:
     info = await prayer_times(city)
+    if info and lang == "en":
+        log.info("SANAD_TOOL kind=prayer_en city=%s n=%d", info.get("label"), len(info.get("times") or []))
+        return prayer_text_en(info)
     if not info:
         name = (city or "").strip()
         if name:
@@ -10935,7 +10991,9 @@ async def _convert_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, data
 # ======================================================================
 
 RESEARCH_HINTS = ("بحث عميق", "بحث موسع", "ابحث بعمق", "بحث بمصادر", "تقرير شامل",
-                  "اعملي تقرير", "اعمل تقرير", "تقرير عن", "deep research")
+                  "اعملي تقرير", "اعمل تقرير", "تقرير عن", "deep research",
+                  "research report", "deep research", "research about", "research on",
+                  "write a report about", "report about", "report on")
 
 RESEARCH_SYSTEM = """انت باحث مصري. هيوصلك موضوع ونتايج بحث حقيقية بمصادرها.
 اكتب تقرير منظم بالعامية المصرية المفهومة، بالشكل ده بالظبط:
@@ -10963,7 +11021,12 @@ def research_topic(text: str) -> str | None:
     out = text or ""
     for hint in sorted(RESEARCH_HINTS, key=len, reverse=True):
         out = re.sub(re.escape(hint), " ", out, flags=re.IGNORECASE)
-    out = re.sub(r"^\s*(عن|حول)\s+", "", out.strip())
+    out = " ".join(out.split()).strip(" :،,.-؟?")
+    out = re.sub(r"(?i)^\s*(please\s+)?(write|make|create|give|prepare|do)\s+(me\s+)?(a\s+|an\s+)?",
+                 "", out).strip()
+    out = re.sub(r"^\s*(عن|حول)\s+", "", out)
+    out = re.sub(r"(?i)^\s*(about|on|into|for)\s+", "", out).strip()
+    out = re.sub(r"(?i)^\s*deep\s+", "", out).strip()
     out = " ".join(out.split()).strip(" :،,.-؟?")
     return out if len(out) >= 3 else ""
 
@@ -11224,6 +11287,18 @@ async def weather_forecast(city: str, use_cache: bool = True) -> dict | None:
     return info
 
 
+WEATHER_CODES_EN = {
+    0: "clear sky", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
+    45: "fog", 48: "freezing fog", 51: "light drizzle", 53: "drizzle",
+    55: "heavy drizzle", 61: "light rain", 63: "rain", 65: "heavy rain",
+    66: "freezing rain", 67: "heavy freezing rain", 71: "light snow", 73: "snow",
+    75: "heavy snow", 77: "snow grains", 80: "light showers", 81: "showers",
+    82: "violent showers", 85: "snow showers", 86: "heavy snow showers",
+    95: "thunderstorm", 96: "thunderstorm with hail", 99: "severe thunderstorm",
+}
+_DAY_LABELS_EN = ("Today", "Tomorrow", "Day after tomorrow", "Day 4", "Day 5")
+
+
 def weather_text(info: dict) -> str:
     current = info.get("current") or {}
     code = int(current.get("weather_code") or 0)
@@ -11253,12 +11328,24 @@ def weather_text(info: dict) -> str:
 
 # ------------------------------------------------------------------ سعر الدهب
 
-GOLD_KEYS = ("الدهب", "الذهب", "عيار", "سعر جرام", "اونصه دهب")
+GOLD_KEYS = ("الدهب", "الذهب", "عيار", "سعر جرام", "اونصه دهب",
+             "gold price", "price of gold", "gold rate")
 
 
 def gold_wanted(text: str) -> bool:
     flat = _flat(text)
     return any(_flat(key) in flat for key in GOLD_KEYS)
+
+
+def gold_text_en(ounce_usd: float, updated: str = "") -> str:
+    gram24 = float(ounce_usd) / GOLD_OUNCE_GRAMS
+    tail = " (updated %s)" % updated if updated else ""
+    return "\n".join([
+        "Gold price now%s:" % tail,
+        "Ounce (24k): %s $" % f"{float(ounce_usd):,.2f}",
+        "Gram (24k): %s $" % f"{gram24:,.2f}",
+        "(Computed from the world ounce price ÷ 31.1; no making charges.)",
+    ])
 
 
 def gold_text(ounce_usd: float, usd_egp: float, updated: str = "") -> str:
@@ -11276,14 +11363,20 @@ def gold_text(ounce_usd: float, usd_egp: float, updated: str = "") -> str:
     ])
 
 
-async def tool_gold() -> str:
+async def tool_gold(lang: str = "ar") -> str:
     ounce = await _http_json("https://api.gold-api.com/price/XAU")
-    fx = await _http_json("https://open.er-api.com/v6/latest/USD")
     price = float((ounce or {}).get("price") or 0)
-    egp = float(((fx or {}).get("rates") or {}).get("EGP") or 0)
-    if price <= 0 or egp <= 0:
-        return "مقدرتش أجيب سعر الدهب دلوقتي. جرّب بعد شوية."
     updated = str((ounce or {}).get("updatedAt") or "")[:16].replace("T", " ")
+    if price <= 0:
+        return "Couldn't get the gold price right now. Try again shortly." if lang == "en" \
+            else "مقدرتش أجيب سعر الدهب دلوقتي. جرّب بعد شوية."
+    if lang == "en":
+        log.info("SANAD_TOOL kind=gold_en ounce=%.2f", price)
+        return gold_text_en(price, updated)
+    fx = await _http_json("https://open.er-api.com/v6/latest/USD")
+    egp = float(((fx or {}).get("rates") or {}).get("EGP") or 0)
+    if egp <= 0:
+        return "مقدرتش أجيب سعر الدهب دلوقتي. جرّب بعد شوية."
     log.info("SANAD_TOOL kind=gold ounce=%.2f usd_egp=%.2f", price, egp)
     return gold_text(price, egp, updated)
 
@@ -11820,7 +11913,34 @@ async def _rain_alert_apply(message, user_id: int, intent) -> None:
     await _send(message, "تمام، هقولك الصبح لو الدنيا هتمطر في %s.\nللقفل: /rain off" % info.get("label"))
 
 
-async def tool_weather(city: str) -> str:
+def weather_text_en(info: dict) -> str:
+    current = info.get("current") or {}
+    code = int(current.get("weather_code") or 0)
+    lines = ["Weather in %s now: %s, %s°C" % (
+        info.get("label"), WEATHER_CODES_EN.get(code, "unknown conditions"),
+        current.get("temperature_2m"))]
+    extra = []
+    if current.get("relative_humidity_2m") is not None:
+        extra.append("humidity %s%%" % current.get("relative_humidity_2m"))
+    if current.get("wind_speed_10m") is not None:
+        extra.append("wind %s km/h" % current.get("wind_speed_10m"))
+    if extra:
+        lines.append(" · ".join(extra))
+    for index, day in enumerate((info.get("days") or [])[:3]):
+        label = _DAY_LABELS_EN[index] if index < len(_DAY_LABELS_EN) else "day %d" % (index + 1)
+        desc = WEATHER_CODES_EN.get(int(day.get("code") or 0), "unknown")
+        if "symbol" in day:
+            rain_line = ("rain %.1f mm expected" % float(day.get("mm") or 0)) if day.get("wet") \
+                else "no rain expected"
+        else:
+            rain_line = "rain chance %d%%" % int(day.get("rain") or 0)
+        lines.append("%s: %s, %s° / %s° · %s" % (
+            label, desc, day.get("tmax"), day.get("tmin"), rain_line))
+    lines.append("(Source: %s)" % (info.get("source") or "Open-Meteo"))
+    return "\n".join(lines)
+
+
+async def tool_weather(city: str, lang: str = "ar") -> str:
     """الطقس دلوقتي + توقعات ٣ أيام من Open-Meteo (مجاني، بدون مفتاح)."""
     if not city:
         return "تحب أعرفك طقس أنهي مدينة؟ اكتب مثلاً: الطقس في القاهرة."
@@ -11832,9 +11952,9 @@ async def tool_weather(city: str) -> str:
         return "خدمة الطقس مش متاحة دلوقتي. جرّب بعد شوية."
     if not (info.get("current") or {}).get("temperature_2m"):
         return "خدمة الطقس مش ردّت دلوقتي. جرّب بعد شوية."
-    log.info("SANAD_TOOL kind=weather city=%s days=%d",
-             info.get("label"), len(info.get("days") or []))
-    return weather_text(info)
+    log.info("SANAD_TOOL kind=weather city=%s days=%d lang=%s",
+             info.get("label"), len(info.get("days") or []), lang)
+    return weather_text_en(info) if lang == "en" else weather_text(info)
 
 
 async def tool_currency(amount: float, src: str, dst: str) -> str:
@@ -14038,7 +14158,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
                     out.append("A[alert-prayer]: %s" % (prayer_alert_intent(text),))
                 elif prayer_city(text) is not None:
                     try:
-                        out.append("A[tool-prayer]: " + asyncio.run(tool_prayer(prayer_city(text))))
+                        out.append("A[tool-prayer]: " + asyncio.run(
+                            tool_prayer(prayer_city(text), "en" if _is_en(text) else "ar")))
                     except Exception as exc:  # noqa: BLE001
                         out.append("A: prayer_error=%s" % type(exc).__name__)
                 elif wants_new_features(text):
@@ -14060,12 +14181,14 @@ class _HealthHandler(BaseHTTPRequestHandler):
                     _wcity = _weather_city(text) or "القاهرة"
                     out.append("A[weather-city]: %s" % _wcity)
                     try:
-                        out.append("A[tool-weather]: " + asyncio.run(tool_weather(_wcity)).splitlines()[0])
+                        out.append("A[tool-weather]: " + asyncio.run(
+                            tool_weather(_wcity, "en" if _is_en(text) else "ar")).splitlines()[0])
                     except Exception as exc:  # noqa: BLE001
                         out.append("A: weather_error=%s" % type(exc).__name__)
                 elif gold_wanted(text):
                     try:
-                        out.append("A[tool-gold]: " + asyncio.run(tool_gold()))
+                        out.append("A[tool-gold]: " + asyncio.run(
+                            tool_gold("en" if _is_en(text) else "ar")).splitlines()[0])
                     except Exception as exc:  # noqa: BLE001
                         out.append("A: gold_error=%s" % type(exc).__name__)
                 elif rain_alert_intent(text) is not None:
@@ -14076,6 +14199,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
                     out.append("A[tool-firstaid]: " + first_aid_text(first_aid_topic(text)).splitlines()[0])
                 elif egp_calc(text):
                     out.append("A[tool-egp]: " + egp_calc(text))
+                elif _wants_download(text):
+                    out.append("A[download-refusal]: سطر الرفض المعتمد")
                 elif wants_audio_summary(text):
                     out.append("A[audio-summary]: نعم")
                 elif coding_wanted(text):
