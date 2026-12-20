@@ -352,7 +352,8 @@ def handle(text: str) -> str | None:
 
 # ------------------------------------------------------------------ طقس وعملة (تفسير فقط، الشبكة في bot.py)
 
-WEATHER_WORDS = ("الطقس", "طقس", "الجو", "درجة الحرارة", "حرارة")
+WEATHER_WORDS = ("الطقس", "طقس", "الجو", "درجة الحرارة", "حرارة",
+                 "weather", "forecast", "temperature", "rain", "how hot", "how cold")
 
 
 def weather_city(text: str) -> str | None:
@@ -361,6 +362,16 @@ def weather_city(text: str) -> str | None:
     low = raw.lower()
     if not any(w in low for w in WEATHER_WORDS):
         return None
+    # English: "weather in London", "forecast for New York", "rain in Tokyo?"
+    if not re.search(r"[\u0600-\u06ff]", raw):
+        m_en = re.search(r"(?:in|at|for)\s+([A-Za-z][A-Za-z .\-']{1,40})", raw)
+        city_en = m_en.group(1).strip(" .?") if m_en else ""
+        if not city_en:
+            m_en2 = re.search(r"(?:weather|forecast|temperature)\s+([A-Za-z][A-Za-z .\-']{1,40})",
+                              raw, flags=re.IGNORECASE)
+            city_en = m_en2.group(1).strip(" .?") if m_en2 else ""
+        city_en = " ".join(city_en.split())
+        return city_en if len(city_en) >= 2 else ""
     # «الطقس في دبي» / «طقس القاهرة» / «الجو النهارده في اسكندرية»
     m = re.search(r"(?:في|ب|بمدينة)\s+([\u0621-\u064A\s]{2,25})", raw)
     if m:
