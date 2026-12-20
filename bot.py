@@ -4174,7 +4174,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     short_chat = mode == "chat" and not attachments and _short_chat(prompt)
     if short_chat:
         old = []
-        max_tokens = min(max_tokens, 170)
+        max_tokens = min(max_tokens, 140)
     if profile:
         # اللي اتعلمناه عن الشخص (تصحيحات، طريقة كلام، شغل) بيتحط قبل أي رد
         system = system + mem_profile_block(profile)
@@ -4249,7 +4249,8 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             log.info("SANAD_ONQ trimmed chars_before=%d chars_after=%d streamed=%s",
                      len(body), len(filtered), bool(streamed_text))
         body = streamed_text or filtered
-        if short_chat and not streamed_text:
+        if short_chat:
+            # حتى لو الرد اتكتب حرف بحرف، بنقفله على ٣ أسطر في آخر تعديل
             trimmed = _chat_trim(body)
             if trimmed:
                 body = trimmed
