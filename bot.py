@@ -1876,6 +1876,7 @@ HELP = """<b>اللي سند بيعمله:</b>
 • يكتبلك رسالة أو بوست أو سيرة ذاتية — /cv
 • يرسم صورة من وصفك، ويترجم نص
 • ينظم يومك — تذكيرات /remind وملاحظات /note
+• يراقب سعر أو خبر ويقولك أول ما يتغير — «راقب سعر الدهب» و/watch
 • بحث عميق بتقرير وملف وورد بمصادره — «اعملي تقرير عن…»
 • ترجمة بأمر واحد لأي لغة — /tr en النص
 • مواقيت الصلاة وتنبيه قبل الأذان /prayer، والطقس وتنبيه مطر /rain
@@ -3065,6 +3066,7 @@ HELP = """<b>اللي سند بيعمله:</b>
 • يكتبلك رسالة أو بوست أو سيرة ذاتية — /cv
 • يرسم صورة من وصفك، ويترجم نص
 • ينظم يومك — تذكيرات /remind وملاحظات /note
+• يراقب سعر أو خبر ويقولك أول ما يتغير — «راقب سعر الدهب» و/watch
 • بحث عميق بتقرير وملف وورد بمصادره — «اعملي تقرير عن…»
 • ترجمة بأمر واحد لأي لغة — /tr en النص
 • مواقيت الصلاة وتنبيه قبل الأذان /prayer، والطقس وتنبيه مطر /rain
@@ -4583,7 +4585,7 @@ MENU_TEXT_2 = """🧰 <b>أدوات</b>
 حاسبة بالجنيه ونسبة ووحدات وعملة وطقس وتوقعات ومواقيت صلاة وتنبيه قبل الأذان وسعر الدهب وQR وباسورد ومؤقت وحاسبة عمر.
 
 🗂️ <b>تنظيم</b>
-تذكيرات وملاحظات وأرقام طوارئ وإسعافات أولية وبحث نت بمصادر وتقرير بملف وقراءة لينك وترجمة وزخرفة وسكريبت ريلز.
+تذكيرات ومراقبة أسعار وأخبار وملاحظات وأرقام طوارئ وإسعافات أولية وبحث نت بمصادر وتقرير بملف وقراءة لينك وترجمة وزخرفة وسكريبت ريلز.
 
 🎮 <b>تسلية</b>
 خمن الرقم وحجر ورقة مقص وثقافة وكلمة من حروف وX-O، ومعاهم نقاط.
@@ -6550,6 +6552,21 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # الأدوات اليومية: رد فوري بدون موديل وبدون أي مفتاح
     if daily_tools is not None and _feature_on("tools"):
+        try:
+            watch = watch_intent(text)
+        except Exception:  # noqa: BLE001
+            watch = None
+        if watch:
+            ok = await asyncio.to_thread(watch_add, user.id, watch[0], watch[1])
+            if not ok:
+                await _send(message, "مش قادر أحفظ المراقبة دلوقتي. جرّب تاني.")
+            else:
+                labels = {"gold": "سعر الدهب عيار 21", "usd": "سعر الدولار", "news": "الأخبار"}
+                await _send(message, "تمام، هراقب %s وأقولك أول ما يتغير.\nللقفل: /watch off"
+                            % labels.get(watch[0], watch[1]))
+                log.info("SANAD_WATCH added kind=%s", watch[0])
+            bump(user.id, "msgs")
+            return
         # تنبيه قبل الأذان، وبعده مواقيت الصلاة نفسها
         try:
             alert_intent = prayer_alert_intent(text)
@@ -6797,6 +6814,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         if _wants_song(text):
             await _handle_song(update, context, text)
+            return
+        if wants_audio_summary(text):
+            await _with_progress(message, "بلخص وبسجل الصوت…",
+                                 lambda: _audio_summary(update, context, text))
+            return
+        if coding_wanted(text):
+            await _answer(update, context, CODING_SYSTEM, text, max_tokens=1400,
+                          remember="(كود)")
             return
         try:
             topic = research_topic(text)
@@ -7460,6 +7485,13 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 return
         caption = (message.caption or "").strip()
         suffix = Path(name or "").suffix.lower().lstrip(".")
+        # تحويل ملفات محلي: PDF→Word، صورة→PDF (بدون موديل وبدون حصة)
+        if _feature_on("files"):
+            try:
+                if await _convert_tool(update, context, data, name, caption, mime, suffix):
+                    return
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_CONVERT failed %s", type(exc).__name__)
         # تحليل بيانات Excel/CSV: إحصاء + رسمة، محليًا
         if (sheet_tools is not None and sheet_tools.available() and suffix in ("xlsx", "xlsm", "csv")
                 and caption and sheet_tools.wants_analysis(caption) and _feature_on("files")):
@@ -9484,6 +9516,11 @@ async def post_init(app: Application) -> None:
         log.warning("alerts loop not started: %s", exc)
 
     try:
+        _start_bg(app, watch_loop(app), "watch_loop")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("watch loop not started: %s", exc)
+
+    try:
         _start_bg(app, keep_warm(app), "keep_warm")
     except Exception as exc:  # noqa: BLE001
         log.warning("keep-warm not started: %s", exc)
@@ -9849,6 +9886,414 @@ async def tool_prayer(city: str) -> str:
 
 
 
+
+# ======================================================================
+# مراقبة سعر/خبر، ملخص صوتي، ووضع مساعد البرمجة
+# ======================================================================
+
+WATCH_HINTS = ("راقب", "تابع", "قولي لما", "نبهني لما", "خبر جديد", "لما يتغير")
+WATCH_TABLE_READY = False
+
+
+def watch_intent(text: str):
+    """(نوع المراقبة, الاستعلام) — gold / usd / news، أو None."""
+    flat = _flat(text)
+    if not any(_flat(hint) in flat for hint in WATCH_HINTS):
+        return None
+    if any(word in flat for word in ("الدهب", "الذهب", "عيار")):
+        return ("gold", "سعر الدهب")
+    if "دولار" in flat:
+        return ("usd", "سعر الدولار")
+    out = text or ""
+    for hint in sorted(WATCH_HINTS, key=len, reverse=True):
+        out = re.sub(re.escape(hint), " ", out, flags=re.IGNORECASE)
+    out = re.sub(r"^\s*(سعر|خبر|أخبار|اخبار|عن|على|علي)\s+", "", out.strip())
+    out = " ".join(out.split()).strip(" :،,.-؟?")
+    return ("news", out) if len(out) >= 3 else None
+
+
+def _watch_tables() -> bool:
+    global WATCH_TABLE_READY
+    if WATCH_TABLE_READY:
+        return True
+    if not _pg_dsn():
+        return False
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS sanad_watch ("
+                    " user_id BIGINT NOT NULL, kind TEXT NOT NULL, query TEXT NOT NULL,"
+                    " last_value TEXT, updated TIMESTAMPTZ DEFAULT now(),"
+                    " PRIMARY KEY (user_id, kind, query))")
+            conn.commit()
+        WATCH_TABLE_READY = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_WATCH table failed: %s", type(exc).__name__)
+        return False
+
+
+def watch_add(user_id: int, kind: str, query: str) -> bool:
+    if not _watch_tables():
+        return False
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO sanad_watch(user_id, kind, query) VALUES (%s,%s,%s)"
+                            " ON CONFLICT (user_id, kind, query) DO UPDATE SET updated=now()",
+                            (int(user_id), kind, query))
+            conn.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_WATCH write failed: %s", type(exc).__name__)
+        return False
+
+
+def watch_list(user_id: int) -> list:
+    if not _watch_tables():
+        return []
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT kind, query, last_value FROM sanad_watch"
+                            " WHERE user_id=%s ORDER BY updated DESC LIMIT 20", (int(user_id),))
+                rows = cur.fetchall()
+        return [{"kind": row[0], "query": row[1], "last": row[2]} for row in rows]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_WATCH list failed: %s", type(exc).__name__)
+        return []
+
+
+def watch_clear(user_id: int) -> int:
+    if not _watch_tables():
+        return 0
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM sanad_watch WHERE user_id=%s", (int(user_id),))
+                removed = cur.rowcount or 0
+            conn.commit()
+        return removed
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_WATCH clear failed: %s", type(exc).__name__)
+        return 0
+
+
+def watch_all(limit: int = 200) -> list:
+    if not _watch_tables():
+        return []
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT user_id, kind, query, last_value FROM sanad_watch"
+                            " ORDER BY updated DESC LIMIT %s", (int(limit),))
+                rows = cur.fetchall()
+        return [{"user_id": int(row[0]), "kind": row[1], "query": row[2], "last": row[3]}
+                for row in rows]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_WATCH all failed: %s", type(exc).__name__)
+        return []
+
+
+def watch_set_value(user_id: int, kind: str, query: str, value: str) -> None:
+    if not _watch_tables():
+        return
+    try:
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE sanad_watch SET last_value=%s, updated=now()"
+                            " WHERE user_id=%s AND kind=%s AND query=%s",
+                            (value, int(user_id), kind, query))
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_WATCH update failed: %s", type(exc).__name__)
+
+
+async def _usd_egp() -> float:
+    data = await _http_json("https://open.er-api.com/v6/latest/USD")
+    try:
+        return float(((data or {}).get("rates") or {}).get("EGP") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+async def _gold_gram21() -> float:
+    ounce = await _http_json("https://api.gold-api.com/price/XAU")
+    price = float((ounce or {}).get("price") or 0)
+    rate = await _usd_egp()
+    if price <= 0 or rate <= 0:
+        return 0.0
+    return price / GOLD_OUNCE_GRAMS * rate * 21 / 24
+
+
+def watch_line(item: dict) -> str:
+    labels = {"gold": "سعر الدهب عيار 21", "usd": "سعر الدولار", "news": "أخبار"}
+    label = labels.get(item.get("kind"), item.get("kind"))
+    extra = " — آخر قيمة: %s" % item["last"] if item.get("last") else ""
+    return "• %s: %s%s" % (label, item.get("query"), extra)
+
+
+async def _watch_tick(app: Application) -> None:
+    """كل نص ساعة: قارن السعر أو الأخبار باللي فات، وبلّغ لو اتغير."""
+    items = await asyncio.to_thread(watch_all)
+    if not items:
+        return
+    settings = load()
+    cache: dict = {}
+    for item in items:
+        kind, query = item["kind"], item["query"]
+        try:
+            if kind in ("gold", "usd"):
+                if kind not in cache:
+                    cache[kind] = await (_gold_gram21() if kind == "gold" else _usd_egp())
+                value = cache[kind]
+                if not value:
+                    continue
+                now_text = "%.2f" % value
+                old = item.get("last")
+                if old:
+                    try:
+                        change = abs(value - float(old)) / float(old) * 100
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        change = 0.0
+                    if change >= 1.0:
+                        name = "الدهب عيار 21" if kind == "gold" else "الدولار"
+                        body = "📈 %s اتغير: %s ج بدل %s ج (%.1f%%)." % (name, now_text, old, change)
+                        try:
+                            await app.bot.send_message(int(item["user_id"]), body)
+                            log.info("SANAD_WATCH kind=%s change=%.2f", kind, change)
+                        except TelegramError as exc:
+                            log.warning("SANAD_WATCH send failed: %s", type(exc).__name__)
+                await asyncio.to_thread(watch_set_value, item["user_id"], kind, query, now_text)
+            elif kind == "news":
+                try:
+                    found = await web_search(settings, query)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("SANAD_WATCH search_failed %s", type(exc).__name__)
+                    continue
+                good = good_sources(found, limit=3)
+                if not good:
+                    continue
+                newest = (good[0].title or "").strip()
+                old = (item.get("last") or "").strip()
+                if old and newest and newest != old:
+                    body = "📰 خبر جديد عن «%s»:\n%s\n%s" % (query, newest, good[0].url)
+                    try:
+                        await app.bot.send_message(int(item["user_id"]), body,
+                                                   disable_web_page_preview=True)
+                        log.info("SANAD_WATCH kind=news")
+                    except TelegramError as exc:
+                        log.warning("SANAD_WATCH send failed: %s", type(exc).__name__)
+                if newest:
+                    await asyncio.to_thread(watch_set_value, item["user_id"], kind, query, newest)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_WATCH item_failed %s", type(exc).__name__)
+
+
+async def watch_loop(app: Application) -> None:
+    await asyncio.sleep(40)
+    while True:
+        try:
+            await _watch_tick(app)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_WATCH loop_failed %s", type(exc).__name__)
+        await asyncio.sleep(1800)
+
+
+async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/watch — اللي بتراقبه، /watch off — وقف كل المراقبة."""
+    message = update.effective_message
+    user = update.effective_user
+    args = [word for word in (context.args or []) if word.strip()]
+    if any(word.casefold() in ("off", "قفل", "ايقاف", "مسح") for word in args):
+        removed = await asyncio.to_thread(watch_clear, user.id)
+        await _send(message, "وقفت %d مراقبة ✅" % removed if removed else "مفيش مراقبة شغالة عندك.")
+        return
+    items = await asyncio.to_thread(watch_list, user.id)
+    if not items:
+        await _send(message, "مفيش حاجة بتراقبها. اكتب مثلاً: «راقب سعر الدهب» "
+                             "أو «قولي لما يطلع خبر عن أسعار البنزين».")
+        return
+    await _send(message, "بتراقب:\n" + "\n".join(watch_line(item) for item in items)
+                + "\nللقفل: /watch off")
+
+
+AUDIO_SUMMARY_HINTS = ("ملخص صوتي", "اسمعني الملخص", "قولي الملخص بصوت", "ملخص بالصوت")
+
+
+def wants_audio_summary(text: str) -> bool:
+    flat = _flat(text)
+    return any(_flat(hint) in flat for hint in AUDIO_SUMMARY_HINTS)
+
+
+async def _audio_summary(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """ملخص قصير لصفحة أو نص، ويتقال بصوت مصري."""
+    message = update.effective_message
+    user = update.effective_user
+    link = only_url(text)
+    source = ""
+    if link:
+        try:
+            page = await fetch_page(link)
+            source = page.text or ""
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_AUDIO fetch_failed %s", type(exc).__name__)
+            await _send(message, "مقدرتش أفتح اللينك ده. جرّب لينك تاني أو ابعت النص.")
+            return
+    if not source:
+        source = text or ""
+        for hint in AUDIO_SUMMARY_HINTS:
+            source = re.sub(re.escape(hint), " ", source)
+        source = " ".join(source.split())
+    if len(source) < 80:
+        await _send(message, "ابعت اللينك أو النص اللي عايز ملخصه بصوت، وأنا أعملك ملخص قصير وأقوله.")
+        return
+    settings = _settings(context)
+    try:
+        reply = await chat(settings, summary_system(), [],
+                           "لخص ده في ٤ سطور بالعامية المصرية، من غير مقدمة:\n" + source[:6000],
+                           max_tokens=400)
+    except RateLimited:
+        await _send(message, "حصة خدمة الذكاء الاصطناعي خلصت مؤقتًا. جرّب في وقت تاني.")
+        return
+    except (Blocked, LLMError, httpx.HTTPError):
+        log.warning("SANAD_AUDIO provider_unavailable")
+        await _send(message, "خدمة التلخيص مش متاحة دلوقتي. جرّب بعد شوية.")
+        return
+    body = _plain(reply.text)[:700]
+    await _send(message, body)
+    await _send_voice(message, body)
+    log.info("SANAD_AUDIO chars=%d", len(body))
+    bump(user.id, "msgs")
+
+
+CODE_HINTS = ("اكتب كود", "اكتبلي كود", "اشرح الكود", "اشرحلي الكود", "صلح الخطأ", "صلّح الخطأ",
+              "فيه خطأ في الكود", "debug", "fix this code", "explain this code")
+CODING_SYSTEM = """انت مبرمج مصري شاطر. بتكتب كود نضيف وبسيط وبشرحه بالمصري.
+قواعد: الكود في بلوك واحد، وبعده سطرين شرح بالعربي (إيه اللي بيعمله وإزاي تشغله).
+لو فيه خطأ: قول السبب في سطر، وبعده الكود المصلح. لو محتاج معلومة ناقصة، اسأل سؤال واحد بس.
+ممنوع تخترع دوال أو مكتبات مش موجودة."""
+
+
+def coding_wanted(text: str) -> bool:
+    flat = _flat(text)
+    return any(_flat(hint) in flat for hint in CODE_HINTS)
+
+
+# ======================================================================
+# تحويل ملفات: PDF ↔ Word، وصور → PDF
+# ======================================================================
+
+JUNK_HOSTS = ("instagram.com", "facebook.com", "pinterest.", "tiktok.com", "x.com",
+              "twitter.com", "threads.net", "snapchat.com", "quora.com", "answers.yahoo",
+              "reddit.com/r/", "linkedin.com/posts")
+
+
+def good_sources(results, limit: int = 10) -> list:
+    """بينقّي نتايج البحث من اللينكات الفاضية (سوشيال/explore) ومن غير مقتطف."""
+    out = []
+    for item in results or []:
+        parsed = urllib.parse.urlparse(item.url or "")
+        host = (parsed.netloc or "").casefold().replace("www.", "")
+        path = (parsed.path or "").casefold()
+        if not host or "/explore/" in path or "/reel" in path:
+            continue
+        if any(junk in host or junk in path for junk in JUNK_HOSTS):
+            continue
+        if len((item.snippet or "").strip()) < 40:
+            continue
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
+PDF_WORD_HINTS = ("لوورد", "للوورد", "وورد", "word", "docx")
+
+
+def wants_pdf_to_word(caption: str) -> bool:
+    low = (caption or "").casefold()
+    return ("pdf" in low and any(word in low for word in PDF_WORD_HINTS)) or "حوّله وورد" in low \
+        or "حوله وورد" in low
+
+
+def wants_image_to_pdf(caption: str) -> bool:
+    low = (caption or "").casefold()
+    if not any(word in low for word in ("pdf", "بيدياف", "بي دي اف")):
+        return False
+    return any(word in low for word in ("حول", "حوّل", "خليه", "اعمله", "اعمل", "صورة", "صور"))
+
+
+async def _convert_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, data: bytes,
+                        name: str, caption: str, mime: str, suffix: str) -> bool:
+    """تحويل محلي بدون موديل: PDF→Word، صورة→PDF."""
+    message = update.effective_message
+    user = update.effective_user
+    stem = Path(name or "ملف").stem[:60] or "ملف"
+    if mime == "application/pdf" and wants_pdf_to_word(caption):
+        if pdf_tools is None or not pdf_tools.available():
+            await _send(message, "قراءة PDF محتاجة مكتبة مش متثبتة على النسخة دي.")
+            return True
+        workdir = Path(tempfile.mkdtemp(prefix="sanad-conv-"))
+        src_path = workdir / "in.pdf"
+        src_path.write_bytes(data)
+        try:
+            text, pages = await asyncio.to_thread(pdf_tools.extract_text, src_path)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_CONVERT pdf_read_failed %s", type(exc).__name__)
+            await _send(message, "مقدرتش أقرا الـPDF ده. جرّب ملف تاني.")
+            shutil.rmtree(workdir, ignore_errors=True)
+            return True
+        if not text.strip():
+            await _send(message, "الـPDF ده صور مش نص، فمش هينفع يتحول وورد من غير OCR. "
+                                 "ابعت الصفحات صور وأنا أستخرج النص.")
+            shutil.rmtree(workdir, ignore_errors=True)
+            return True
+        try:
+            docx_bytes, _meta = await asyncio.to_thread(office_tools.make_docx, text, stem)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_CONVERT docx_failed %s", type(exc).__name__)
+            await _send(message, "مقدرتش أجهز ملف الوورد. جرّب تاني.")
+            shutil.rmtree(workdir, ignore_errors=True)
+            return True
+        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            await message.reply_document(document=io.BytesIO(docx_bytes),
+                                         filename=office_tools.safe_name(stem),
+                                         caption=f"اتحول من PDF ({pages} صفحة) لملف وورد.")
+        except TelegramError as exc:
+            log.warning("SANAD_CONVERT send_failed %s", type(exc).__name__)
+            await _send(message, "الملف اتعمل بس مقدرتش أبعته. جرّب تاني.")
+            return True
+        log.info("SANAD_CONVERT op=pdf2word pages=%d bytes=%d", pages, len(docx_bytes))
+        bump(user.id, "files")
+        return True
+    if mime.startswith("image/") and wants_image_to_pdf(caption):
+        try:
+            from PIL import Image
+            image = Image.open(io.BytesIO(data)).convert("RGB")
+            out = io.BytesIO()
+            image.save(out, format="PDF", resolution=150)
+            pdf_bytes = out.getvalue()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_CONVERT image_pdf_failed %s", type(exc).__name__)
+            await _send(message, "مقدرتش أحول الصورة لـPDF. جرّب صورة تانية.")
+            return True
+        try:
+            await message.reply_document(document=io.BytesIO(pdf_bytes),
+                                         filename=office_tools.safe_name(stem + "-pdf"),
+                                         caption="الصورة بقت ملف PDF.")
+        except TelegramError as exc:
+            log.warning("SANAD_CONVERT send_failed %s", type(exc).__name__)
+            await _send(message, "الملف اتعمل بس مقدرتش أبعته. جرّب تاني.")
+            return True
+        log.info("SANAD_CONVERT op=image2pdf bytes=%d", len(pdf_bytes))
+        bump(user.id, "files")
+        return True
+    return False
+
+
 # ======================================================================
 # بحث عميق بتقرير، وترجمة بأمر واحد
 # ======================================================================
@@ -9901,7 +10346,7 @@ async def _deep_research(update: Update, context: ContextTypes.DEFAULT_TYPE, top
             log.info("SANAD_LIMIT hit u=%s used=%s cap=%s", uid_tag(user.id), used_now, cap)
             await _send(message, limits.LIMIT_LINE.format(used=used_now, limit=cap))
             return
-    queries = [topic, topic + " 2026"]
+    queries = [topic, topic + " 2026", topic + " تقرير"]
     results: list = []
     seen: set = set()
     for query in queries:
@@ -9910,12 +10355,17 @@ async def _deep_research(update: Update, context: ContextTypes.DEFAULT_TYPE, top
         except Exception as exc:  # noqa: BLE001
             log.warning("SANAD_RESEARCH search_failed %s", type(exc).__name__)
             found = []
-        for item in found:
+        for item in good_sources(found):
             if item.url not in seen:
                 seen.add(item.url)
                 results.append(item)
+        if len(results) >= 4:
+            break
+    log.info("SANAD_RESEARCH sources=%d", len(results))
     if not results:
-        await _send(message, "البحث مش راجع نتايج دلوقتي. جرّب بعد شوية أو صيغة تانية للموضوع.")
+        await _send(message, "دورت على مصادر للموضوع ده وملقيتش حاجة أعتمد عليها "
+                             "(اللينكات اللي رجعت مش مصادر). جرّب صيغة تانية أو موضوع أوضح، "
+                             "ومش هكتب تقرير من غير مصادر.")
         return
     prompt = ("الموضوع: %s\n\nنتايج البحث:\n%s\n\nاكتب التقرير بالشكل المطلوب."
               % (topic, format_for_model(results[:10])))
@@ -10801,6 +11251,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("tr", cmd_tr))
+    app.add_handler(CommandHandler("watch", cmd_watch))
     app.add_handler(CommandHandler("prayer", cmd_prayer))
     app.add_handler(CommandHandler("rain", cmd_rain))
     app.add_handler(CommandHandler("id", cmd_id))
