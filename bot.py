@@ -1410,8 +1410,8 @@ def invite_redeem(code: str, user_id: int, *, max_users: int = 0, pepper: str = 
                              "used_count": int(row["used_count"]) + 1,
                              "revoked_at": row["revoked_at"], "expires_at": row["expires_at"],
                              "note": row["note"] or ""})
-            ADMIN_LOG.info("SANAD_ADMIT user_id=%s invite=%s issuer=%s",
-                           user_id, invite_id, row["created_by"])
+            ADMIN_LOG.info("SANAD_ADMIT u=%s invite=%s issuer=%s",
+                           uid_tag(user_id), invite_id, uid_tag(row["created_by"]))
             return {"ok": True, "reason": "redeemed", "invite_id": invite_id, "fresh": True,
                     "issuer": int(row["created_by"]),
                     "used": int(row["used_count"]) + 1, "max": int(row["max_uses"])}
@@ -1590,11 +1590,12 @@ def ensure_coadmins(settings: Settings) -> None:
         try:
             staff_grant(uid, by=owner, owner_ids=owners, scopes={"full": True})
         except InviteError as exc:
-            ADMIN_LOG.warning("SANAD_COADMIN failed user_id=%s reason=%s", uid, exc.reason)
+            ADMIN_LOG.warning("SANAD_COADMIN failed u=%s reason=%s", uid_tag(uid), exc.reason)
             continue
         scopes = staff_scopes(uid) or {}
-        ADMIN_LOG.info("SANAD_COADMIN ready user_id=%s scopes=%s owner=%s",
-                       uid, ",".join(sorted(k for k, v in scopes.items() if v)) or "none", owner)
+        ADMIN_LOG.info("SANAD_COADMIN ready u=%s scopes=%s owner=%s",
+                       uid_tag(uid), ",".join(sorted(k for k, v in scopes.items() if v)) or "none",
+                       uid_tag(owner))
 
 
 def member_revoke(user_id: int, *, by: int, owner_ids: tuple[int, ...]) -> bool:
@@ -2930,10 +2931,33 @@ def _log_send(text: str, mode: str, message_id: int | None = None, ms: int | Non
         next(_SEND_SEQ), len(text or ""), mode,
         "-" if message_id is None else int(message_id),
         "-" if ms is None else int(ms))
-    # نص الرد نفسه، مقطوع ومحدود — عشان أي رد وحش نقدر نقراه بدل ما نخمّنه
+    # مفيش نص هنا: عدد الحروف بس، عشان أي رد وحش نعرف حجمه من غير ما نحفظ كلام حد
     logging.getLogger("sanad.sends").info(
-        "SANAD_REPLY chars=%d text=%s", len(text or ""),
-        (text or "")[:400].replace("\n", " ⏎ "))
+        "SANAD_REPLY chars=%d status=sent", len(text or ""))
+
+
+_RID_SEQ = itertools.count(1)
+
+
+def _next_rid() -> str:
+    """رقم طلب قصير يربط سطور نفس الرد من غير أي بيانات عن المستخدم."""
+    return "r%d" % next(_RID_SEQ)
+
+
+def uid_tag(user_id) -> str:
+    """بصمة ثابتة ٨ حروف للمستخدم — كافية للمتابعة، مش كافية لمعرفة مين هو.
+
+    الملح من متغير بيئة (أو توكن البوت) عشان الهاش مايتفكش بالبروت فورس على مدى الأرقام.
+    """
+    salt = (os.getenv("SANAD_LOG_SALT") or os.getenv("BOT_TOKEN") or "sanad").encode("utf-8")
+    raw = ("%s:%s" % (salt.decode("utf-8", "ignore"), int(user_id or 0))).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:8]
+
+
+def _reply_log(user_id, provider: str, body: str, status: str = "ok") -> None:
+    """سطر واحد لأي رد: رقم طلب، بصمة مستخدم، المزوّد، عدد الحروف، الحالة. مفيش نص."""
+    log.info("SANAD_REPLY u=%s rid=%s provider=%s chars=%d status=%s",
+             uid_tag(user_id), _next_rid(), provider or "unknown", len(body or ""), status)
 
 
 def _reply_latency_ms(message) -> int | None:
@@ -3469,7 +3493,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
         except Exception:  # noqa: BLE001
             ok, used_now, cap = True, 0, 0
         if not ok:
-            log.info("SANAD_LIMIT hit user_id=%s used=%s cap=%s", int(user.id), used_now, cap)
+            log.info("SANAD_LIMIT hit u=%s used=%s cap=%s", uid_tag(user.id), used_now, cap)
             await _send(message, limits.LIMIT_LINE.format(used=used_now, limit=cap))
             return None
 
@@ -3549,8 +3573,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     # الذاكرة الدائمة: المحادثة العادية بس هي اللي بتتحفظ (الفويس والصور مش بتتسجل)
     if mode == "chat":
         # آخر الردود بتتسجل في اللوج عشان لو رد وحش نقدر نقراه ونصلحه — محدود ومقطوع
-        log.info("SANAD_REPLY user_id=%s chars=%d text=%s",
-                 int(user.id), len(body), body[:400].replace("\n", " ⏎ "))
+        _reply_log(user.id, "model", body)
     if suffix:
         await _send(message, f"{html.escape(body)}\n\n{suffix}", html_mode=True)
     else:
@@ -3635,7 +3658,7 @@ async def _word_doc(update: Update, context: ContextTypes.DEFAULT_TYPE, request:
         except Exception:  # noqa: BLE001
             ok, used_now, cap = True, 0, 0
         if not ok:
-            log.info("SANAD_LIMIT hit user_id=%s used=%s cap=%s", int(user.id), used_now, cap)
+            log.info("SANAD_LIMIT hit u=%s used=%s cap=%s", uid_tag(user.id), used_now, cap)
             await _send(message, limits.LIMIT_LINE.format(used=used_now, limit=cap))
             return
     await _typing(context, message.chat_id)
@@ -4584,7 +4607,7 @@ async def cmd_flags(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     user = update.effective_user
     if not _is_owner(settings, user.id):
-        log.warning("SANAD_FLAGS_DENIED user_id=%s", int(user.id))
+        log.warning("SANAD_FLAGS_DENIED u=%s", uid_tag(user.id))
         await _send(update.effective_message, "الأمر ده للمالك بس.")
         return
     if feature_flags is None:
@@ -4603,7 +4626,7 @@ async def cmd_flag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = _settings(context)
     user = update.effective_user
     if not _is_owner(settings, user.id):
-        log.warning("SANAD_FLAG_DENIED user_id=%s", int(user.id))
+        log.warning("SANAD_FLAG_DENIED u=%s", uid_tag(user.id))
         await _send(update.effective_message, "الأمر ده للمالك بس.")
         return
     args = [a.strip() for a in (context.args or []) if a.strip()]
@@ -4622,7 +4645,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     settings = _settings(context)
     user = update.effective_user
     if not _is_owner(settings, user.id):
-        log.warning("SANAD_BROADCAST_DENIED user_id=%s", int(user.id))
+        log.warning("SANAD_BROADCAST_DENIED u=%s", uid_tag(user.id))
         await _send(update.effective_message, BROADCAST_NOT_OWNER)
         return
     text = " ".join(context.args or []).strip()
@@ -5566,7 +5589,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         note_id = add_note(user.id, body[:400])
         bump(user.id, "msgs")
-        log.info("SANAD_NOTE saved user_id=%s id=%s chars=%d", user.id, note_id, len(body))
+        log.info("SANAD_NOTE saved u=%s id=%s chars=%d", uid_tag(user.id), note_id, len(body))
         await _send(message, f"سجلتها ✅ (#{note_id})\n/notes بيوريك كل ملاحظاتك.")
         return
 
@@ -6070,7 +6093,7 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if mime.startswith("image/"):
             # آخر صورة بتتحفظ قبل أي مسار تاني، عشان «عدّل الصورة» بعدين برسالة نصية تلاقيها
             await asyncio.to_thread(remember_photo, user.id, mime, data)
-            log.info("SANAD_LASTPHOTO saved user_id=%s mime=%s bytes=%d", user.id, mime, len(data))
+            log.info("SANAD_LASTPHOTO saved u=%s mime=%s bytes=%d", uid_tag(user.id), mime, len(data))
         if (image_studio is not None and image_studio.available()
                 and mime.startswith("image/") and edit_caption
                 and image_studio.wants_edit(edit_caption) and _feature_on("files")):
@@ -8153,7 +8176,7 @@ async def _pilot_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     staff_ok = bool(user) and not user.is_bot and staff_is_admin(int(user.id))
     if staff_ok and user.id != owner_id:
         logging.getLogger("sanad.handlers").info(
-            "SANAD_PILOT staff allowed user_id=%s", int(user.id))
+            "SANAD_PILOT staff allowed u=%s", uid_tag(user.id))
     # العضو اللي دخل بدعوة بيتكلم عادي؛ واللي جاي بكود بيعدي لـ/start عشان يستخدمه
     member_ok = bool(user) and not user.is_bot and invite_is_admitted(int(user.id))
     command = ((msg.text or "") if msg is not None else "").split(maxsplit=1)
@@ -8170,7 +8193,7 @@ async def _pilot_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if msg is not None and (msg.text or "").startswith("/"):
                 head = (msg.text or "").split(maxsplit=1)[0][:16]
             logging.getLogger("sanad.handlers").warning(
-                "SANAD_PILOT ignored user_id=%s kind=%s cmd=%s chat=%s",
+                "SANAD_PILOT ignored u=%s kind=%s cmd=%s chat=%s",
                 int(user.id), kind, head or "-",
                 getattr(room, "type", "?"))
         raise ApplicationHandlerStop
@@ -8309,7 +8332,7 @@ async def on_unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     message = update.effective_message
     user = update.effective_user
     command = ((message.text or "").split(maxsplit=1) or [""])[0][:32]
-    log.info("SANAD_UNKNOWN_CMD user_id=%s cmd=%s", int(getattr(user, "id", 0)), command)
+    log.info("SANAD_UNKNOWN_CMD u=%s cmd=%s", uid_tag(getattr(user, "id", 0)), command)
     await _send(message, UNKNOWN_COMMAND_REPLY)
 
 
@@ -8331,7 +8354,7 @@ async def on_unhandled_message(update: Update, context: ContextTypes.DEFAULT_TYP
             kind = "dice"
     line = {"sticker": STICKER_REPLY, "location": PLACE_REPLY, "contact": CONTACT_REPLY,
             "poll": POLL_REPLY, "dice": GENERIC_MEDIA_REPLY}.get(kind, GENERIC_MEDIA_REPLY)
-    log.info("SANAD_UNHANDLED user_id=%s kind=%s", int(getattr(user, "id", 0)), kind)
+    log.info("SANAD_UNHANDLED u=%s kind=%s", uid_tag(getattr(user, "id", 0)), kind)
     await _send(message, line)
 
 
@@ -8679,6 +8702,39 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path.rstrip("/") == "/logtest":
+            params = urllib.parse.parse_qs(query)
+            key = (params.get("key") or [""])[0]
+            expected = os.getenv("SANAD_SELFTEST_KEY", "").strip()
+            if not expected or key != expected:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            marker = (params.get("q") or [""])[0].strip()[:200]
+            if not marker:
+                body = b"q required"
+                status = 400
+            else:
+                try:
+                    settings = load()
+                    reply = asyncio.run(chat(settings, chat_system(), [], marker, max_tokens=80))
+                    text = _plain(reply.text)
+                    _reply_log(0, reply.provider, text)
+                    body = ("ok provider=%s chars=%d logged=count-only"
+                            % (reply.provider, len(text))).encode("utf-8")
+                    status = 200
+                except Exception as exc:  # noqa: BLE001
+                    body = ("probe error=" + type(exc).__name__).encode("utf-8")
+                    status = 503
+            logging.getLogger("sanad.probe").info(
+                "SANAD_LOGTEST chars=%d status=%d", len(marker), status)
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path.rstrip("/") == "/lastphoto":
             params = urllib.parse.parse_qs(query)
             key = (params.get("key") or [""])[0]
@@ -8761,7 +8817,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 status, body = 503, ("probe error=" + type(exc).__name__).encode()
             logging.getLogger("sanad.probe").info(
-                "SANAD_MEMTEST uid=%s chars=%d", uid, len(body))
+                "SANAD_MEMTEST u=%s chars=%d", uid_tag(uid), len(body))
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -8809,7 +8865,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             else:
                 status, body = _intent_probe(questions)
             logging.getLogger("sanad.probe").info(
-                "SANAD_INTENTPROBE %s", body.decode("utf-8", "ignore")[-60:].replace("\n", " | "))
+                "SANAD_INTENTPROBE n=%d bytes=%d", len(questions), len(body or b""))
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
