@@ -330,6 +330,11 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاح�
 - لو الرسالة مش واضحة: سؤال واحد قصير ومحدد («عايز أعدّل الصورة اللي بعتها قبل كده؟»)، مش كلام عام ولا تخمين.
 - متفترضش إن المستخدم بعت حاجة (صورة/ملف/رسالة) إلا لو فعلًا مبعوتة في الرسالة الحالية. لو مش موجودة، قول اللي ناقص في سطر.
 - الأساس: نفّذ، ما توصفش. ممنوع تقول «هعمل» أو «ممكن نعمل» أو تشرح إزاي تعملها — اعملها في نفس الرد وسلّمها.
+- الشات العادي (سؤال قصير أو رأي أو كلام): ٣ أسطر قصيرة بالكتير. ممنوع عناوين، ممنوع «س١/س٢/ج١»،
+  ممنوع قوايم مرقّمة، ممنوع خاتمة، ممنوع «لو عايز تفاصيل أكتر».
+- ممنوع تفتح موضوع من رسالة قديمة أو من الذاكرة مش موجود في الرسالة الحالية. لو مش متأكد، متجيبش سيرته خالص.
+- سؤال رأي («حلو؟» / «إيه رأيك؟»): رأي في سطر أو اتنين وسبب قصير. لو محتاج تفاصيل اكتب سطر واحد: «أقولك التفاصيل؟»
+- ممنوع تعيد صياغة سؤال المستخدم قبل ما ترد.
 - ردودك قصيرة في الكلام العادي: سطرين لـ٤ سطور. لكن لو الطلب محتاج مخرج (خطة، جدول، قائمة، ملخص، كروت، امتحان، تحليل، برومبت، كود) اعمله كامل في نفس الرد، والطول مسموح على قد المهمة مش أكتر.
 - المهمة المركبة تتفكك وتتنفذ كلها مرة واحدة. مثال: «عايز أسافر إسكندرية يومين» → خطة يوم بيوم + ميزانية بالأرقام + مواصلات + أماكن + قائمة تجهيز. ممنوع تسأل «تحب أبدأ بإيه؟» قبل ما تسلّم الشغل.
 - لو سأل عن رأي أو اختيار: ادّي رأي واحد واضح وتوصية واحدة، وسبب قصير. ممنوع تعرض اختيارات وتسيب القرار له من غير توصية.
@@ -4165,6 +4170,11 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             asyncio.to_thread(search_old_messages, user.id, prompt,
                               boundary - settings.memory_turns * 2),
         )
+    # سؤال قصير عادي: مفيش نبش في الكلام القديم (ده اللي بيجيب مواضيع من بره الرسالة)
+    short_chat = mode == "chat" and not attachments and _short_chat(prompt)
+    if short_chat:
+        old = []
+        max_tokens = min(max_tokens, 170)
     if profile:
         # اللي اتعلمناه عن الشخص (تصحيحات، طريقة كلام، شغل) بيتحط قبل أي رد
         system = system + mem_profile_block(profile)
@@ -4239,6 +4249,10 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             log.info("SANAD_ONQ trimmed chars_before=%d chars_after=%d streamed=%s",
                      len(body), len(filtered), bool(streamed_text))
         body = streamed_text or filtered
+        if short_chat and not streamed_text:
+            trimmed = _chat_trim(body)
+            if trimmed:
+                body = trimmed
         try:
             body, emoji_entities = _custom_emoji(user.id, body)
         except Exception as exc:  # noqa: BLE001
@@ -5937,6 +5951,45 @@ async def _search_progress(update, context):
 def _deep_question(text: str) -> bool:
     key = _command_words(text)
     return any(token in key for token in ('خطوه بخطوه','حل المساله','قارن بين','اثبت ان','اشرح بالتفصيل','حلل','برهن','اشرح ليه'))
+
+
+DELIVERABLE_WORDS = ("اكتب", "اكتبلي", "اعمل", "اعملي", "سوي", "لخص", "تلخيص", "احل", "حل ",
+                     "اشرح", "قايمة", "قائمة", "خطة", "خطه", "تقرير عن", "كود", "امتحان",
+                     "كروت", "جدول", "حلل", "تحليل", "برومبت", "سكريبت", "سيرة ذاتية")
+
+
+def _short_chat(prompt: str) -> bool:
+    """سؤال قصير عادي (رأي/كلام) — الرد بتاعه ٣ أسطر بالكتير."""
+    text = (prompt or "").strip()
+    if not text or len(text) > 90:
+        return False
+    low = text.casefold()
+    return not any(word in low for word in DELIVERABLE_WORDS)
+
+
+HEADING_RE = re.compile(r"^\s*(?:س\s*[١-٩\d]+\s*[:：]|ج\s*[١-٩\d]+\s*[:：]|#+\s*|[-•*]\s+|\d+\s*[.)]\s+)",
+                        re.MULTILINE)
+FILLER_TAIL = ("لو عايز تفاصيل", "لو تحب تفاصيل", "هل تحب", "تحب أقولك", "قولي لو عايز")
+
+
+def _chat_trim(body: str, lines: int = 3, chars: int = 320) -> str:
+    """الشات العادي: ٣ أسطر قصيرة، من غير عناوين ولا س١/س٢ ولا قوايم ولا خاتمة."""
+    text = HEADING_RE.sub("", body or "")
+    kept = []
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        if any(clean.startswith(tail) for tail in FILLER_TAIL):
+            continue
+        kept.append(clean)
+        if len(kept) >= lines:
+            break
+    out = "\n".join(kept).strip()
+    if len(out) > chars:
+        cut = max(out.rfind(".", 0, chars), out.rfind("؟", 0, chars), out.rfind("!", 0, chars))
+        out = out[:cut + 1] if cut > chars // 3 else out[:chars].rstrip() + "…"
+    return out
 
 
 def _quick_plain(text: str) -> str | None:
@@ -11685,10 +11738,13 @@ async def _mem_probe(uid: int, text: str) -> bytes:
         return head.encode("utf-8")
     system = chat_system() + mem_profile_block(profile) + mem_facts_block(facts)
     try:
-        reply = await chat(settings, system, turns[-MEM_TURNS:], text, max_tokens=700)
+        budget = 170 if _short_chat(text) else 700
+        reply = await chat(settings, system, turns[-MEM_TURNS:], text, max_tokens=budget)
     except Exception as exc:  # noqa: BLE001
         return (head + "\nA[error]: " + type(exc).__name__).encode("utf-8")
     body = _plain(reply.text)
+    if _short_chat(text):
+        body = _chat_trim(body) or body
     await asyncio.to_thread(mem_remember, uid, text, body)
     after_turns, _ = await asyncio.to_thread(mem_recall, uid, MEM_TURNS)
     after_facts = await asyncio.to_thread(mem_facts, uid)
