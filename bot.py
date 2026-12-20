@@ -1281,6 +1281,19 @@ def _pg_connect():
     return psycopg.connect(_pg_dsn(), connect_timeout=10)
 
 
+def owner_id() -> int | None:
+    """رقم مالك البوت من متغير البيئة بس — مفيش أي رقم تيليجرام مكتوب في الكود."""
+    raw = (os.getenv("OWNER_ID") or os.getenv("SANAD_OWNER_ID") or "").strip()
+    if not raw:
+        log.warning("SANAD_OWNER unset — مفيش OWNER_ID في البيئة")
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        log.warning("SANAD_OWNER invalid — OWNER_ID مش رقم")
+        return None
+
+
 def _pg_err(exc: Exception) -> str:
     """نوع الخطأ وأول سطر منه بعد شيل أي حاجة شكلها بيانات اتصال أو سر."""
     text = (str(exc) or "").splitlines()[0] if str(exc) else ""
@@ -6378,7 +6391,8 @@ _FACT_PATTERNS = (
     ("بحب", re.compile(r"(?:بحب|بموت في|مفضل|مفضّلة|أفضل)\s+([^\n،.]{2,40})")),
     ("مش بحب", re.compile(r"(?:مش بحب|مبطل|مش بطيق)\s+([^\n،.]{2,40})")),
     ("موعد", re.compile(r"(?:موعدي|عندي موعد|ميعادي)\s+([^\n،.]{2,50})")),
-    ("شغل", re.compile(r"(?:بشتغل|شغلانتي|وظيفتي|أنا طالب في|طالب في)\s+([^\n،.]{2,40})")),
+    ("شغل", re.compile(r"(?:بشتغل|أنا شغال|شغال|شغلانتي|وظيفتي|أنا طالب في|طالب في)"
+                       r"\s+([^\n،.]{2,40})")),
     ("سكن", re.compile(r"(?:ساكن في|بسكن في|أنا من)\s+([^\n،.]{2,30})")),
     ("سن", re.compile(r"(?:عندي|عمري)\s+(\d{1,2})\s*(?:سنة|سنه)")),
 )
@@ -6401,6 +6415,9 @@ def extract_facts(text: str) -> list[tuple[str, str]]:
             if len(value) > 15:
                 value = re.split(r"\s+و(?=\S)", value)[0].strip(" .،:؛-")
             if value.casefold() in _QUESTION_VALUES:
+                continue
+            # «شغال على حاجة» مش وظيفة
+            if kind == "شغل" and re.match(r"^(على|علي|في|مع|عشان|بـ|ب)", value):
                 continue
             if value and not any(value == v for _, v in found):
                 found.append((kind, value[:160]))
@@ -7086,7 +7103,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _watch = _friend_watch.pop(user.id, None)
         if _watch and time.monotonic() - _watch.get("at", 0) < 86400:
             try:
-                _owner = int(os.getenv("OWNER_ID") or 9206229379)
+                _owner = owner_id()
+                if _owner is None:
+                    raise RuntimeError("OWNER_ID مش متظبط")
                 await context.bot.send_message(
                     chat_id=_owner,
                     text="المستلم رد على رسالة سند. الطلب جاي من مستخدم %s." % _watch.get("from"))
@@ -11216,7 +11235,7 @@ async def _memtest20_async() -> str:
         return "memtest20_error=%s facts=%d profile_chars=%d" % (
             type(exc).__name__, len(facts or []), len(profile_text or ""))
     body = _plain(reply.text).replace("\n", " ⏎ ")
-    hit = sum(1 for word in ("كريم", "القهوة", "مبرمج") if word in body)
+    hit = sum(1 for word in ("كريم", "قهوة", "مبرمج") if word in body)
     return "memtest20 hits=%d/3 facts=%d profile_chars=%d answer=%s" % (
         hit, len(facts or []), len(profile_text or ""), body[:220])
 
@@ -12752,7 +12771,10 @@ def _forward_text(user, request_text: str, when: str | None = None) -> tuple[str
 
 async def forward_request(bot, user, request_text: str) -> str:
     """يبعت الطلب للمالك (أو يحدّث رسالة الطلب لو اتكرر) ويرجّع الرد اللي العميل هيشوفه."""
-    owner = int(os.getenv("OWNER_ID") or 9206229379)
+    owner = owner_id()
+    if owner is None:
+        log.info("SANAD_FORWARD no_owner")
+        return FORWARD_REPLY
     if not forward_enabled():
         log.info("SANAD_FORWARD off")
         return FORWARD_REPLY
@@ -14012,7 +14034,12 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             action = (params.get("action") or ["create"])[0]
-            owner = int(os.getenv("OWNER_ID") or 9206229379)
+            owner = owner_id()
+            if owner is None:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             pepper = _str("INVITE_PEPPER")
             ttl = _int("INVITE_TTL_HOURS", INVITE_DEFAULT_TTL_HOURS)
             cap = _int("INVITE_MAX_OUTSTANDING", INVITE_MAX_OUTSTANDING)
@@ -14094,7 +14121,16 @@ class _HealthHandler(BaseHTTPRequestHandler):
                    "---- رسالة المالك ----", body,
                    "---- رد المستخدم ----", FORWARD_REPLY]
             if send_it:
-                owner = int(os.getenv("OWNER_ID") or 9206229379)
+                owner = owner_id()
+                if owner is None:
+                    out.append("owner=unset — مفيش إرسال")
+                    body = ("\n".join(out)).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 token = (os.getenv("BOT_TOKEN") or "").strip()
                 api = "https://api.telegram.org/bot%s/" % token
                 try:
