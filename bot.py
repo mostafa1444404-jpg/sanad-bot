@@ -670,9 +670,17 @@ TRANSLATE_SYSTEM = """انت مترجم. ترجم النص اللي هيوصلك
 اكتب الترجمة بس."""
 
 
+_SAY_VERBS = ("قول", "اكتب", "عبر", "قل", "احكي")
+
+
 def wants_translate(text: str) -> bool:
     low = (text or "").casefold()
-    return any(h.casefold() in low for h in TRANSLATE_HINTS)
+    if any(h.casefold() in low for h in TRANSLATE_HINTS):
+        return True
+    # «قول بالإنجليزي أنا جعان» / «اكتب بالفرنساوي …»: فعل كلام + اسم لغة
+    if translate_target(text) and any(v in low for v in _SAY_VERBS):
+        return True
+    return False
 
 
 def translate_target(text: str) -> str | None:
@@ -13830,7 +13838,11 @@ def games_reply(text: str, chat_id: int, user_id: int, is_group: bool = False) -
         return "مفيش لعبة شغالة."
     if low in ("نقاطي", "نقاطى"):
         return "نقاطك: %d" % game_points(user_id)
-    m = re.search(r"العب\s+(رقم|حجر|ثقافة|حروف|x-o|xo)", low)
+    for phrase, kind in (("حجر ورقة مقص", "حجر"), ("حجر ورقه مقص", "حجر"),
+                         ("ورقة مقص", "حجر"), ("حجره ورقه مقص", "حجر")):
+        if phrase in low:
+            return game_start(chat_id, kind, is_group)
+    m = re.search(r"(?:العب|العن|ألعب|العبلي)\s+(?:لعبة\s*)?(رقم|حجر|ثقافة|حروف|x-o|xo)", low)
     if m:
         kind = m.group(1).replace("xo", "x-o")
         if is_group and kind not in ("رقم", "x-o"):

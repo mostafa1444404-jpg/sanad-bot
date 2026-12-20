@@ -155,6 +155,9 @@ CONV_RE = re.compile(r"([\d.]+)\s*([^\d\s]+(?:\s[^\d\s]+)?)\s*(?:الى|إلى|�
 
 def convert(text: str) -> str | None:
     raw = _norm(text).replace("كم يساوي", "").replace("حوّل", "").replace("حول", "")
+    # «5 كلم لمتر»: اللام ملزوقة بالوحدة، فنفصلها عشان CONV_RE يشوفها
+    raw = re.sub(r"\sل([\u0621-\u064A]+)",
+                 lambda mm: (" لـ " + mm.group(1)) if mm.group(1) in UNITS else mm.group(0), raw)
     m = CONV_RE.search(raw)
     if not m:
         return None
@@ -364,12 +367,13 @@ def weather_city(text: str) -> str | None:
         return None
     # English: "weather in London", "forecast for New York", "rain in Tokyo?"
     if not re.search(r"[\u0600-\u06ff]", raw):
-        m_en = re.search(r"(?:in|at|for)\s+([A-Za-z][A-Za-z .\-']{1,40})", raw)
+        m_en = re.search(r"\b(?:in|at|for)\s+([A-Za-z][A-Za-z .\-']{1,40})", raw)
         city_en = m_en.group(1).strip(" .?") if m_en else ""
         if not city_en:
-            m_en2 = re.search(r"(?:weather|forecast|temperature)\s+([A-Za-z][A-Za-z .\-']{1,40})",
+            m_en2 = re.search(r"\b(?:weather|forecast|temperature)\b\s+([A-Za-z][A-Za-z .\-']{1,40})",
                               raw, flags=re.IGNORECASE)
             city_en = m_en2.group(1).strip(" .?") if m_en2 else ""
+        city_en = re.sub(r"^(?:the|a|an)\s+", "", city_en.strip(), flags=re.IGNORECASE)
         city_en = " ".join(city_en.split())
         return city_en if len(city_en) >= 2 else ""
     # «الطقس في دبي» / «طقس القاهرة» / «الجو النهارده في اسكندرية»

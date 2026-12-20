@@ -965,6 +965,44 @@ def reg_67_no_owner_id_in_code() -> None:
 
 
 
+def reg_68_english_weather_city() -> None:
+    """طقس إنجليزي: «what is the weather in Cairo» لازم يطلّع Cairo مش «the weather Cairo».
+
+    كان الـregex بياخد «at» جوّه «what» فيقرا المدينة غلط.
+    """
+    assert bot.daily_tools.weather_city("what is the weather in Cairo") == "Cairo"
+    assert bot.daily_tools.weather_city("weather in Cairo") == "Cairo"
+    assert bot.daily_tools.weather_city("what is the forecast for London") == "London"
+    assert bot.daily_tools.weather_city("الطقس في القاهرة") == "القاهرة"
+
+
+def reg_69_games_start_naturally() -> None:
+    """الألعاب تبدأ بالصيغ الطبيعية: «العن لعبة حجر ورقة مقص» و«لعبة حجر ورقة مقص»."""
+    bot._games.clear()
+    try:
+        assert "حجر ورقة مقص" in (bot.games_reply("العن لعبة حجر ورقة مقص", 991, 992) or "")
+        assert "حجر ورقة مقص" in (bot.games_reply("لعبة حجر ورقة مقص", 993, 994) or "")
+        assert "حجر ورقة مقص" in (bot.games_reply("حجر ورقة مقص", 995, 996) or "")
+        assert "خمن الرقم" in (bot.games_reply("العب رقم", 997, 998) or "")
+    finally:
+        bot._games.clear()
+
+
+def reg_70_unit_conversion_with_lam() -> None:
+    """«حول 5 كلم لمتر» يتحوّل فعلًا: اللام الملزوقة كانت بتخلي الطلب يروح للموديل."""
+    assert bot.daily_tools.convert("حول 5 كلم لمتر") == "5 كلم = 5,000 متر"
+    assert bot.daily_tools.convert("10 كلم الى متر") == "10 كلم = 10,000 متر"
+    assert bot.daily_tools.convert("حول 3 متر لسنتيمتر") == "3 متر = 300 سنتيمتر"
+
+
+def reg_71_translate_say_verb() -> None:
+    """«قول بالإنجليزي …» تترجم: فعل كلام + اسم لغة من غير كلمة «ترجم»."""
+    assert bot.wants_translate("قول بالإنجليزي أنا تعبان")
+    assert bot.wants_translate("اكتب بالفرنساوي أنا جعان")
+    assert not bot.wants_translate("اكتبلي كود بايثون يجمع رقمين")
+    assert bot.translate_target("قول بالإنجليزي أنا تعبان") == "الإنجليزية"
+
+
 TESTS = [
     reg_01_no_clarification_question,
     reg_02_no_repeated_fixed_block,
@@ -1033,6 +1071,10 @@ TESTS = [
     reg_65_model_routing_by_task,
     reg_66_memory_after_many_turns,
     reg_67_no_owner_id_in_code,
+    reg_68_english_weather_city,
+    reg_69_games_start_naturally,
+    reg_70_unit_conversion_with_lam,
+    reg_71_translate_say_verb,
 ]
 
 
