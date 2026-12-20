@@ -13570,6 +13570,21 @@ class _HealthHandler(BaseHTTPRequestHandler):
                         out.append("A[tool-prayer]: " + asyncio.run(tool_prayer(prayer_city(text))))
                     except Exception as exc:  # noqa: BLE001
                         out.append("A: prayer_error=%s" % type(exc).__name__)
+                elif wants_new_features(text):
+                    out.append("A[new-features]: " + new_features_messages()[0][:260].replace("\n", " ⏎ "))
+                elif _wants_song(text):
+                    out.append("song=True")
+                    out.append("A: [مسار موسيقى — بيدور ويبعت الكارت]")
+                elif _wants_note(text):
+                    out.append("A[note]: " + _note_payload(text)[:80])
+                elif _wants_reminder(text):
+                    parsed = _parse_reminder_local(text)
+                    out.append("A[reminder]: " + (str(parsed[0]) + " | " + parsed[1][:40] if parsed
+                                                  else "هيسأل الموديل يفهمها"))
+                elif games_reply(text, 990001, 5550001, False):
+                    out.append("A[game]: " + (games_reply(text, 990001, 5550001, False) or "")[:80])
+                elif wants_translate(text):
+                    out.append("A[translate]: " + (translate_target(text) or translate_default_target(translate_payload(text))))
                 elif _weather_city(text) is not None:
                     _wcity = _weather_city(text) or "القاهرة"
                     out.append("A[weather-city]: %s" % _wcity)
