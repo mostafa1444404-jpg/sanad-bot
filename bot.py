@@ -449,6 +449,7 @@ def song_system() -> str:
 def chat_system(today: str | None = None, user_name: str | None = None, mode: str | None = None) -> str:
     user_line = f"اسم اللي بتكلمه: {user_name}." if user_name else ""
     text = CHAT_SYSTEM.format(today=today or today_ar(), user_line=user_line).strip()
+    text += features_block()
     if mode in _PERSONAS:
         text += "\nأسلوب الرد المفضّل: " + _PERSONAS[mode][1]
     return text
@@ -3039,7 +3040,8 @@ _last_seen: dict[int, float] = {}
 _user_locks: dict[int, asyncio.Lock] = {}
 _video_lock = asyncio.Lock()
 
-MUSIC_HINTS = ("يوت", "اغني", "أغني", "موسيقى", "song", "انغامي", "أنغامي")
+MUSIC_HINTS = ("يوت", "اغني", "أغني", "اغنيه", "أغنيه", "اغنية", "أغنية", "موسيقى", "song",
+               "انغامي", "أنغامي", "شغل اغنية", "شغل أغنية", "هات اغنية", "هات أغنية")
 DOWNLOAD_HINTS = ("تنزيل", "تحميل", "نزّل", "حمّل", "download", "mp3", "mp4")
 DOWNLOAD_REFUSAL = (
     "مش بعمل تنزيل ملفات صوت أو فيديو من أي منصة 🙏 "
@@ -6445,6 +6447,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await _send(message, "عايز أقولك إيه بصوتي؟ اكتب السؤال وأنا أرد عليك صوت.")
             bump(user.id, "msgs")
             return
+    # «إيه الجديد فيك» / «مميزاتك» / «بتعمل ايه»: قايمة حقيقية من الكود
+    if wants_new_features(text):
+        for chunk in new_features_messages():
+            await _send(message, chunk)
+        log.info("SANAD_NEW features_sent")
+        bump(user.id, "msgs")
+        return
     intent = _intent(text)
     if intent == "invite":
         await _invite_reply(update, context)
@@ -8835,7 +8844,7 @@ def _wants_cv_text(text: str) -> bool:
 
 
 NOTE_HINTS = ("احفظ ملاحظة", "احفظلى ملاحظة", "احفظ لي ملاحظة", "سجل ملاحظة", "سجّل ملاحظة",
-              "خد عندك", "اكتب عندك", "حطها في الملاحظات")
+              "خد عندك", "اكتب عندك", "حطها في الملاحظات", "نوتة", "نوته", "ملاحظة:", "ملاحظه:")
 
 
 def _wants_note(text: str) -> bool:
@@ -9480,6 +9489,7 @@ async def post_init(app: Application) -> None:
                     BotCommand("search", "بحث في النت"),
                     BotCommand("remind", "فكرني بحاجة"),
                     BotCommand("reminders", "تذكيراتي"),
+                    BotCommand("new", "إيه اللي نزل جديد"),
                     BotCommand("tr", "ترجمة بأمر واحد"),
                     BotCommand("prayer", "مواقيت الصلاة والتنبيه"),
                     BotCommand("rain", "الطقس وتنبيه المطر"),
@@ -9503,6 +9513,7 @@ async def post_init(app: Application) -> None:
             BotCommand("post", "انشر في قناة (للأدمن)"),
             BotCommand("search", "بحث في النت"),
             BotCommand("reminders", "تذكيراتي"),
+            BotCommand("new", "إيه اللي نزل جديد"),
             BotCommand("tr", "ترجمة بأمر واحد"),
             BotCommand("prayer", "مواقيت الصلاة والتنبيه"),
             BotCommand("rain", "الطقس وتنبيه المطر"),
@@ -10317,6 +10328,96 @@ CODING_SYSTEM = """انت مبرمج مصري شاطر. بتكتب كود نضي
 def coding_wanted(text: str) -> bool:
     flat = _flat(text)
     return any(_flat(hint) in flat for hint in CODE_HINTS)
+
+
+# ======================================================================
+# قايمة الإصدارات: إيه اللي نزل في سند فعلاً — عشان ما يخترعش قدرات
+# ======================================================================
+
+RELEASES = (
+    ("20 ديسمبر 2026", (
+        "مواقيت الصلاة وتنبيه قبل الأذان — /prayer",
+        "الطقس دلوقتي وتوقعات ٣ أيام وتنبيه مطر — /rain",
+        "سعر الدهب عيار ٢١ و٢٤ بالجنيه من سعر الأونصة العالمي",
+        "أرقام الطوارئ المصرية و٩ كروت إسعافات أولية",
+        "رد صوتي بالمصري — «قولها بصوتك» أو ابعت فويس",
+        "ترجمة بأمر واحد لأي لغة — /tr en النص",
+        "بحث عميق بتقرير منظم وملف وورد بمصادره — «اعملي تقرير عن…»",
+        "مراقبة سعر أو خبر وتنبيه أول ما يتغير — /watch",
+        "تحويل PDF لملف وورد، وتحويل صورة لـPDF",
+        "ملخص صوتي من مقال أو نص",
+        "وضع مساعد برمجة: اكتب كود، اشرح كود، صلّح خطأ",
+        "فلتر لمصادر البحث عشان ما يرجعش لينكات فاضية",
+    )),
+    ("19 ديسمبر 2026", (
+        "تذكيرات وملاحظات — /remind و/note",
+        "تنزيل فيديو وصوت MP3 من تيك توك وإنستجرام وفيسبوك وX",
+        "بحث موسيقى بكفر وألبوم ومعاينة ٣٠ ثانية و٣ بدائل",
+        "PDF: نص وبحث وتلخيص وتقسيم، وWord وPowerPoint وExcel بتحليل ورسم بياني",
+        "الصور: تعديل وتكبير وقص وفلاتر وواترمارك وتحويل صيغة، وتوليد صورة من وصفك",
+        "وضع الطالب: شرح، امتحان بإجابات، كروت مراجعة، جدول مذاكرة",
+        "حماية الجروبات من اللينكات والسبام والكلمات الممنوعة",
+        "ألعاب: خمن الرقم، حجر ورقة مقس، X-O، ثقافة، كلمة من حروف",
+        "حاسبة ونسبة ووحدات وعملة وQR وباسورد ومؤقت وحاسبة عمر",
+        "لوحة المميزات /menu، وسياسة الخصوصية /privacy",
+    )),
+    ("18 ديسمبر 2026", (
+        "أول نسخة: محادثة بالعامية المصرية",
+        "تلخيص ملفات ولينكات",
+    )),
+)
+
+NEW_FEATURE_WORDS = ("الجديد", "جديد فيك", "نزل فيك", "نزل جديد", "اللي نزل", "إيه الجديد",
+                     "ايه الجديد", "اي الجديد", "مميزاتك", "ميزاتك", "امكانياتك", "إمكانياتك",
+                     "قدراتك", "بتعرف تعمل ايه", "بتعمل ايه", "تعمل ايه", "بتقدر تعمل ايه",
+                     "بتساعد في ايه", "بتعمل إيه", "new features", "what's new")
+
+
+def wants_new_features(text: str) -> bool:
+    flat = _flat(text)
+    if flat.strip() in ("new", "/new", "جديد"):
+        return True
+    return any(_flat(word) in flat for word in NEW_FEATURE_WORDS)
+
+
+def new_features_messages(limit: int = 2) -> list:
+    """قايمة حقيقية من الكود، بأحدث حاجة الأول، رسالتين بالكتير."""
+    parts = ["أحدث اللي نزل في سند فعلاً:"]
+    for date, items in RELEASES:
+        block = ["", "🗓️ " + date] + ["• " + item for item in items]
+        candidate = "\n".join(parts + block)
+        if len(candidate) > 3500 and len(parts) > 1:
+            break
+        parts += block
+    first = "\n".join(parts)
+    tail = ("\n\nلو عايز التفاصيل: /menu — ولو سألت عن حاجة مش في القايمة دي، "
+            "يبقى مش موجودة في سند دلوقتي.")
+    if len(first) + len(tail) <= 3800:
+        return [first + tail]
+    return [first[:3800], tail.strip()]
+
+
+def features_block() -> str:
+    """بلوك قصير يتزق في system prompt عشان ما يخترعش قدرات."""
+    newest = RELEASES[0]
+    lines = ["", "قدرات سند الحقيقية (آخر تحديث %s):" % newest[0]]
+    lines += ["- " + item for item in newest[1]]
+    lines += [
+        "- قواعد صارمة: لو حد سأل «إيه الجديد» أو «بتعمل إيه» أو «مميزاتك»، ارد بقايمة من اللي فوق "
+        "بأحدث حاجة الأول، كل ميزة سطر، من غير كلام عام.",
+        "- ممنوع تقول إنك بتجرب أداة أو نسخة تجريبية أو إن ناس بتطورها معاه.",
+        "- ممنوع تخترع قدرة مش في القايمة. لو الطلب مش موجود، قول «مش موجودة في سند دلوقتي» في سطر، "
+        "وبعدها أقرب حاجة موجودة.",
+    ]
+    return "\n".join(lines)
+
+
+async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/new — إيه اللي نزل جديد."""
+    message = update.effective_message
+    for chunk in new_features_messages():
+        await _send(message, chunk)
+    log.info("SANAD_NEW features_sent")
 
 
 # ======================================================================
@@ -11393,6 +11494,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("tr", cmd_tr))
     app.add_handler(CommandHandler("watch", cmd_watch))
+    app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("prayer", cmd_prayer))
     app.add_handler(CommandHandler("rain", cmd_rain))
     app.add_handler(CommandHandler("id", cmd_id))
@@ -12152,9 +12254,15 @@ def _is_yes(text: str) -> bool:
     return any(low == w or low.startswith(w + " ") or low.startswith(w) for w in _YES_WORDS)
 
 
+CALL_PATTERNS = (r"كلم\s+\S+\s+(?:تليفون|على التليفون|في التليفون)",
+                 r"اتصل\s+(?:ب|بـ)\S+", r"رن\s+على\s+\S+")
+
+
 def _call_wanted(text: str) -> bool:
     low = (text or "").strip().lower()
-    return any(h in low for h in CALL_HINTS)
+    if any(h in low for h in CALL_HINTS):
+        return True
+    return any(re.search(pattern, low) for pattern in CALL_PATTERNS)
 
 
 def _hotel_wanted(text: str) -> bool:
@@ -12654,6 +12762,8 @@ def games_reply(text: str, chat_id: int, user_id: int, is_group: bool = False) -
     low = text.strip().lower()
     if "العب معايا" in low or low in ("العب", "ألعاب", "العاب"):
         return games_menu(is_group)
+    if low in ("خمن الرقم", "خمن رقم", "العب خمن الرقم", "لعبة خمن الرقم"):
+        low = "العب رقم"
     if low in ("وقف اللعبة", "الغاء اللعبة", "إلغاء اللعبة"):
         if game_active(chat_id):
             game_stop(chat_id)
